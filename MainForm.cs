@@ -62,6 +62,7 @@ internal sealed class MainForm : Form
     private readonly Panel _callBar = new();
     private readonly Label _callBarText = new();
     private readonly Button _callBarHangup = new();
+    private readonly Button _callBarRejoin = new();
     private readonly Panel _convHeader = new();
     private readonly PictureBox _peerAvatar = new();
     private readonly Label _peerName = new();
@@ -90,12 +91,14 @@ internal sealed class MainForm : Form
         if (!demo)
         {
             _net = new Transport();
-            _call = new CallManager(_net);
+            _call = new CallManager(_net, _settings);
             _presence = new Presence(_net);
             _call.StateChanged += OnCallStateChanged;
             _call.ScreenChanged += OnScreenChanged;
             _call.Notice += ShowNotice;
             _call.CallEnded += OnCallEnded;
+            _call.PeerLeft += _ => _sounds.Play(Sounds.Kind.Hangup);
+            _call.PeerReturned += _ => _sounds.Play(Sounds.Kind.Message);
             _call.Audio.NoiseSuppression = _settings.NoiseSuppression;
             _call.Audio.NoiseGate = _settings.NoiseGate;
             SteamFriends.OnPersonaStateChange += _ => _lastFriendsRefresh = DateTime.MinValue;
@@ -237,13 +240,25 @@ internal sealed class MainForm : Form
         _callBarText.Dock = DockStyle.Fill;
         _callBarText.TextAlign = ContentAlignment.MiddleLeft;
         _callBarText.Font = T.Name;
-        _callBarText.Click += (_, _) => { if (_call != null) SelectFriendById(_call.Peer.Value); };
+        _callBarText.Click += (_, _) =>
+        {
+            if (_call == null) return;
+            var id = _call.State != CallState.Idle ? _call.Peer.Value : _call.Rejoinable?.Peer.Value ?? 0;
+            if (id != 0) SelectFriendById(id);
+        };
         T.StyleButton(_callBarHangup, T.Red);
         _callBarHangup.Dock = DockStyle.Right;
         _callBarHangup.Width = 110;
         _callBarHangup.Text = "Завершить";
         _callBarHangup.Click += (_, _) => OnEndButton();
-        _callBar.Controls.AddRange([_callBarText, _callBarHangup]);
+        T.StyleButton(_callBarRejoin, T.Green);
+        _callBarRejoin.Dock = DockStyle.Right;
+        _callBarRejoin.Width = 120;
+        _callBarRejoin.Text = "↩  Вернуться";
+        _callBarRejoin.Visible = false;
+        _callBarRejoin.Click += (_, _) => _call?.Rejoin();
+        var barGap = new Panel { Dock = DockStyle.Right, Width = 6, BackColor = Color.Transparent };
+        _callBar.Controls.AddRange([_callBarText, _callBarRejoin, barGap, _callBarHangup]);
 
         // Шапка переписки
         _convHeader.Dock = DockStyle.Top;
@@ -751,7 +766,7 @@ internal sealed class MainForm : Form
         _starBtn.ForeColor = fav ? T.Gold : T.TextDim;
         _starBtn.Location = new Point(_peerName.Right + 4, 14);
 
-        if (!(_call?.State == CallState.InCall && _call.Peer.Value == _selected))
+        if (!(_call != null && _call.State != CallState.Idle && _call.Peer.Value == _selected))
         {
             _peerStatus.Text = f?.Status ?? "";
             _peerStatus.ForeColor = f?.StatusColor ?? T.TextDim;
@@ -873,7 +888,9 @@ internal sealed class MainForm : Form
         {
             case CallState.Ringing: _call!.Decline(); break;
             case CallState.Calling:
-            case CallState.InCall: _call!.Hangup(); break;
+            case CallState.InCall:
+            case CallState.Waiting: _call!.Hangup(); break;
+            case CallState.Idle when _call?.Rejoinable != null: _call.DismissRejoin(); break;
         }
     }
 
@@ -888,6 +905,9 @@ internal sealed class MainForm : Form
                 FlashTaskbar();
                 _sounds.Loop(Sounds.Kind.Ringtone);
                 ShowFromTray();
+                break;
+            case CallState.Calling when _call!.IsRejoining:
+                _sounds.StopLoop();
                 break;
             case CallState.Calling:
                 _sounds.Loop(Sounds.Kind.Ringback);
@@ -927,15 +947,19 @@ internal sealed class MainForm : Form
     {
         var s = CurrentState;
         bool withSelected = _call != null && s != CallState.Idle && _call.Peer.Value == _selected;
+        bool canRejoinSelected = s == CallState.Idle && _call?.Rejoinable?.Peer.Value == _selected && _selected != 0;
+        bool talking = s is CallState.InCall or CallState.Waiting;
 
         // Кнопки шапки
         _hCall.Visible = !withSelected;
         _hCall.Enabled = s == CallState.Idle;
+        _hCall.Text = canRejoinSelected ? "↩  Вернуться" : "📞  Позвонить";
         Theme.Recolor(_hCall, _hCall.Enabled ? T.Green : T.Grey);
         _hAccept.Visible = withSelected && s == CallState.Ringing;
         _hEnd.Visible = withSelected;
         _hEnd.Text = s switch { CallState.Ringing => "Отклонить", CallState.Calling => "Отменить", _ => "Завершить" };
-        _hMute.Visible = _hScreen.Visible = _hVolume.Visible = withSelected && s == CallState.InCall;
+        _hMute.Visible = _hVolume.Visible = withSelected && talking;
+        _hScreen.Visible = withSelected && s == CallState.InCall;
         if (_call != null)
         {
             _hMute.Text = _call.Audio.Muted ? "🔇  Микрофон выкл" : "🎙  Микрофон вкл";
@@ -948,38 +972,70 @@ internal sealed class MainForm : Form
         // Строка состояния под именем
         _meTalk.Visible = _peerTalk.Visible = withSelected && s == CallState.InCall;
         _peerStatus.Visible = !(withSelected && s == CallState.InCall);
-        if (withSelected)
-        {
-            _peerStatus.Text = s switch
-            {
-                CallState.Calling => "📞  Вызов… ждём ответа",
-                CallState.Ringing => "📞  Входящий звонок",
-                _ => ""
-            };
-            _peerStatus.ForeColor = T.InApp;
-        }
+        if (withSelected) UpdateCallTimer();
         else UpdateConversationHeader();
 
-        // Плашка звонка с другим другом
-        _callBar.Visible = s != CallState.Idle && !withSelected;
+        // Плашка сверху: звонок с другим другом, или звонок, в который можно вернуться
+        bool rejoinBar = s == CallState.Idle && _call?.Rejoinable != null;
+        _callBar.Visible = (s != CallState.Idle && !withSelected) || rejoinBar;
+        _callBarRejoin.Visible = rejoinBar;
+        _callBarHangup.Text = rejoinBar ? "✕" : "Завершить";
+        _callBarHangup.Width = rejoinBar ? Scale(44) : Scale(110);
+        _callBar.BackColor = rejoinBar || s == CallState.Waiting ? Color.FromArgb(70, 58, 26) : Color.FromArgb(34, 66, 38);
         UpdateCallTimer();
         OnScreenChanged();
     }
 
+    /// <summary>Тексты со временем: длительность, обратный отсчёт ожидания/возврата. Каждые 200 мс.</summary>
     private void UpdateCallTimer()
     {
-        if (_call == null || _call.State == CallState.Idle) return;
+        if (_call == null) return;
+
+        if (_call.State == CallState.Idle)
+        {
+            if (_call.Rejoinable is { } rj)
+            {
+                var left = rj.Until - DateTime.Now;
+                if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+                _callBarText.Text = $"↩  Звонок с {Names.Of(rj.Peer)} ещё идёт — можно вернуться · {Fmt(left)}";
+            }
+            return;
+        }
+
         var name = Names.Of(_call.Peer);
         var d = DateTime.Now - _call.CallStarted;
+        var wait = _call.WaitLeft < TimeSpan.Zero ? TimeSpan.Zero : _call.WaitLeft;
+        string waitText = _call.WaitReason == WaitReason.PeerLeft
+            ? $"⏳  {name} вышел(а) из звонка — ждём · {Fmt(wait)}"
+            : $"📶  Связь пропала — переподключаемся… · {Fmt(wait)}";
+
         _callBarText.Text = _call.State switch
         {
+            CallState.Calling when _call.IsRejoining => $"↩  Возвращаемся в звонок с {name}…",
             CallState.Calling => $"📞  Звоним {name}…",
             CallState.Ringing => $"📞  Входящий звонок: {name} — нажмите, чтобы ответить",
+            CallState.Waiting => waitText,
             _ => $"📞  Разговор с {name} · {Fmt(d)}"
         };
-        if (_call.State == CallState.InCall)
+
+        if (_call.Peer.Value != _selected) return;
+        switch (_call.State)
         {
-            _peerTalk.Text = $"●  {name}  ·  {Fmt(d)}" + (_call.Audio.EchoCancellation ? "" : "  ·  без эхоподавления");
+            case CallState.InCall:
+                _peerTalk.Text = $"●  {name}  ·  {Fmt(d)}" + (_call.Audio.EchoCancellation ? "" : "  ·  без эхоподавления");
+                break;
+            case CallState.Waiting:
+                _peerStatus.Text = waitText;
+                _peerStatus.ForeColor = T.Away;
+                break;
+            case CallState.Calling:
+                _peerStatus.Text = _call.IsRejoining ? "↩  Возвращаемся в звонок…" : "📞  Вызов… ждём ответа";
+                _peerStatus.ForeColor = T.InApp;
+                break;
+            case CallState.Ringing:
+                _peerStatus.Text = "📞  Входящий звонок";
+                _peerStatus.ForeColor = T.InApp;
+                break;
         }
     }
 
@@ -1128,7 +1184,7 @@ internal sealed class MainForm : Form
                 _meTalk.ForeColor = c.Audio.Muted ? T.Red : (now - c.Audio.LastVoiceOut).TotalMilliseconds < 300 ? T.InApp : T.TextDim;
                 _peerTalk.ForeColor = (now - c.Audio.LastVoiceIn).TotalMilliseconds < 300 ? T.InApp : T.TextDim;
             }
-            else if (_call is { State: not CallState.Idle }) UpdateCallTimer();
+            else if (_call != null && (_call.State != CallState.Idle || _call.Rejoinable != null)) UpdateCallTimer();
 
             if (_chatView.HasActiveFiles) _chatView.Refresh(false);
         }

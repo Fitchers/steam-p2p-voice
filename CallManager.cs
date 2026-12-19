@@ -5,41 +5,81 @@ using SteamCall.Sharing;
 
 namespace SteamCall;
 
-public enum CallState { Idle, Calling, Ringing, InCall }
+/// <summary>
+/// Idle — звонка нет; Calling — вызываем (или возвращаемся); Ringing — входящий;
+/// InCall — разговор; Waiting — собеседник вышел или пропала связь, звонок держится 2 минуты.
+/// </summary>
+public enum CallState { Idle, Calling, Ringing, InCall, Waiting }
+
+public enum WaitReason { PeerLeft, ConnectionLost }
 
 /// <summary>Итог звонка — для записи в историю чата.</summary>
 internal sealed record CallSummary(SteamId Peer, bool Outgoing, bool Connected, TimeSpan Duration, string Reason);
 
+/// <summary>Звонок, в который можно вернуться (вы вышли, перезапустили программу и т.п.).</summary>
+internal sealed record RejoinInfo(SteamId Peer, uint Session, DateTime Until, DateTime Started, bool Outgoing);
+
 /// <summary>
-/// Сигнализация звонка (вызов, ответ, сброс, таймауты, совместимость версий),
-/// голос (AudioEngine) и демонстрация экрана. Методы — из UI-потока.
+/// Звонок «как в Discord»: это сессия, а не одноразовое соединение.
+///  • «Завершить» — вы выходите, собеседник остаётся и ждёт; 2 минуты можно вернуться одной кнопкой.
+///  • Пропала связь — обе стороны ждут до 2 минут и сами продолжают разговор, когда пакеты снова пошли.
+///  • Упала/перезапустилась программа — звонок запомнен, после запуска можно вернуться.
+///  • Сессия кончается, когда вышли оба или прошло 2 минуты ожидания.
+/// Плюс голос (AudioEngine) и демонстрация экрана. Методы — из UI-потока.
 /// </summary>
 internal sealed class CallManager : IDisposable
 {
-    private readonly Transport _net;
-    private ScreenSender? _screenSender;
-    private DateTime _lastPingSent;
-    private bool _outgoing;
+    public static readonly TimeSpan HoldTime = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan LostAfter = TimeSpan.FromSeconds(8);
 
+    private readonly Transport _net;
+    private readonly Settings _settings;
+    private ScreenSender? _screenSender;
     private StreamAudioSender? _streamAudioSender;
+    private DateTime _lastPingSent;
+    private DateTime _lastPersist;
+    private DateTime _stateSince;
+    private bool _outgoing;
+    private bool _rejoining;
+    private DateTime _lastPeerAlive;
+    private int _peerVersion = Proto.Version;
 
     public AudioEngine Audio { get; }
     public ScreenReceiver RemoteScreen { get; }
     public StreamAudioReceiver RemoteAudio { get; } = new();
 
     public CallState State { get; private set; } = CallState.Idle;
+    public WaitReason WaitReason { get; private set; }
     public SteamId Peer { get; private set; }
+    public uint Session { get; private set; }
+
+    /// <summary>Начало звонка (для длительности в истории).</summary>
     public DateTime CallStarted { get; private set; }
+
+    /// <summary>Когда началось ожидание (для обратного отсчёта 2 минут).</summary>
+    public DateTime WaitingSince { get; private set; }
+    public TimeSpan WaitLeft => State == CallState.Waiting ? HoldTime - (DateTime.Now - WaitingSince) : TimeSpan.Zero;
+
+    /// <summary>Звонок, в который можно вернуться (когда сами вышли).</summary>
+    public RejoinInfo? Rejoinable { get; private set; }
+
     public bool SharingScreen => _screenSender != null;
+    public bool SharingAudio => _streamAudioSender != null;
+
+    /// <summary>Идёт возврат в звонок (а не новый вызов).</summary>
+    public bool IsRejoining => _rejoining;
 
     public event Action? StateChanged;
     public event Action? ScreenChanged;
     public event Action<string>? Notice;
     public event Action<CallSummary>? CallEnded;
+    public event Action<SteamId>? PeerLeft;
+    public event Action<SteamId>? PeerReturned;
 
-    public CallManager(Transport net)
+    public CallManager(Transport net, Settings settings)
     {
         _net = net;
+        _settings = settings;
         Audio = new AudioEngine(net);
         RemoteScreen = new ScreenReceiver(net);
 
@@ -48,9 +88,10 @@ internal sealed class CallManager : IDisposable
         _net.StreamAudioReceived += (from, data) => RemoteAudio.OnPacket(from, data);
         _net.ConnectionFailed += id =>
         {
-            if (id != Peer || State == CallState.Idle) return;
-            End(sendHangup: false, $"Соединение с {Names.Of(id)} оборвалось");
+            if (id == Peer && State == CallState.InCall) StartWaiting(WaitReason.ConnectionLost);
         };
+
+        RestoreAfterRestart();
     }
 
     // ===================== Действия пользователя =====================
@@ -60,19 +101,25 @@ internal sealed class CallManager : IDisposable
         if (State != CallState.Idle) return;
         if (target == SteamClient.SteamId) { Notice?.Invoke("Нельзя позвонить самому себе"); return; }
 
+        // Звоним тому же, в чей звонок можно вернуться, — просто возвращаемся
+        if (Rejoinable is { } rj && rj.Peer == target) { Rejoin(); return; }
+        DismissRejoin();
+
         Peer = target;
+        Session = (uint)Random.Shared.Next(1, int.MaxValue);
         _outgoing = true;
+        _rejoining = false;
         _lastPingSent = DateTime.Now;
         CallStarted = DateTime.Now;
-        _net.Send(target, new PacketWriter(Proto.Call).U8(Proto.Version));
+        _net.Send(target, CallPacket(Proto.Call));
         SetState(CallState.Calling);
     }
 
     public void Accept()
     {
         if (State != CallState.Ringing) return;
-        _net.Send(Peer, new PacketWriter(Proto.Accept).U8(Proto.Version));
-        BeginCall();
+        _net.Send(Peer, CallPacket(Proto.Accept));
+        BeginCall(fresh: true);
     }
 
     public void Decline()
@@ -82,10 +129,71 @@ internal sealed class CallManager : IDisposable
         End(sendHangup: false, "Вы отклонили звонок");
     }
 
+    /// <summary>
+    /// Кнопка «Завершить». В разговоре — выходим, но собеседник остаётся ждать, а мы 2 минуты можем вернуться.
+    /// В ожидании (собеседник уже вышел) — завершаем звонок для всех.
+    /// </summary>
     public void Hangup()
     {
-        if (State == CallState.Idle) return;
-        End(sendHangup: true, State == CallState.Calling ? "Звонок отменён" : "Звонок завершён");
+        switch (State)
+        {
+            case CallState.Idle:
+                return;
+            case CallState.InCall when _peerVersion >= 3:
+                Leave();
+                return;
+            case CallState.Calling when _rejoining:
+                _rejoining = false;
+                SetState(CallState.Idle);
+                return;
+            default:
+                End(sendHangup: true, State == CallState.Calling ? "Звонок отменён" : "Звонок завершён");
+                return;
+        }
+    }
+
+    /// <summary>Завершить для всех (без возможности вернуться).</summary>
+    public void EndForAll()
+    {
+        if (State == CallState.Idle) { DismissRejoin(); return; }
+        End(sendHangup: true, "Звонок завершён");
+    }
+
+    private void Leave()
+    {
+        _net.Send(Peer, new PacketWriter(Proto.Leave).U32(Session));
+        Rejoinable = new RejoinInfo(Peer, Session, DateTime.Now + HoldTime, CallStarted, _outgoing);
+        StopMedia();
+        Peer = default;
+        SetState(CallState.Idle);
+        Notice?.Invoke($"Вы вышли из звонка. Вернуться можно в течение 2 минут — кнопка «Вернуться»");
+    }
+
+    /// <summary>Вернуться в звонок, из которого вышли (или после перезапуска программы).</summary>
+    public void Rejoin()
+    {
+        if (State != CallState.Idle || Rejoinable is not { } rj) return;
+        if (DateTime.Now > rj.Until) { DismissRejoin(); Notice?.Invoke("Звонок уже завершён"); return; }
+
+        Peer = rj.Peer;
+        Session = rj.Session;
+        CallStarted = rj.Started;
+        _outgoing = rj.Outgoing;
+        _rejoining = true;
+        _stateSince = DateTime.Now;
+        _lastPingSent = DateTime.Now;
+        _net.Send(Peer, CallPacket(Proto.Rejoin));
+        SetState(CallState.Calling);
+    }
+
+    /// <summary>Отказаться от возврата: звонок завершается и у собеседника.</summary>
+    public void DismissRejoin()
+    {
+        if (Rejoinable is not { } rj) return;
+        Rejoinable = null;
+        _net.Send(rj.Peer, new PacketWriter(Proto.Hangup).U32(rj.Session));
+        ClearPersisted();
+        StateChanged?.Invoke();
     }
 
     public void ToggleMute() => Audio.Muted = !Audio.Muted;
@@ -117,8 +225,6 @@ internal sealed class CallManager : IDisposable
         ScreenChanged?.Invoke();
     }
 
-    public bool SharingAudio => _streamAudioSender != null;
-
     // ===================== Входящие пакеты =====================
 
     private void OnControl(SteamId from, PacketReader r)
@@ -127,8 +233,8 @@ internal sealed class CallManager : IDisposable
         {
             case Proto.Call:
             {
-                int ver = r.Remaining > 0 ? r.U8() : 1;
-                if (ver < Proto.Version)
+                var (ver, sid) = ReadVerSession(r);
+                if (ver < Proto.MinCompatible)
                 {
                     _net.Send(from, new PacketWriter(Proto.Decline));
                     Notice?.Invoke($"{Names.Of(from)} звонит со старой версии SteamTalk — пусть перезапустит программу, она обновится");
@@ -137,7 +243,10 @@ internal sealed class CallManager : IDisposable
 
                 if (State == CallState.Idle)
                 {
+                    if (Rejoinable?.Peer == from) Rejoinable = null; // новый звонок от того же — старый забываем
                     Peer = from;
+                    Session = sid;
+                    _peerVersion = ver;
                     _outgoing = false;
                     CallStarted = DateTime.Now;
                     SetState(CallState.Ringing);
@@ -146,35 +255,120 @@ internal sealed class CallManager : IDisposable
                 {
                     _net.Send(from, new PacketWriter(Proto.Decline)); // заняты
                 }
-                else if (State == CallState.Calling)
+                else if (State == CallState.Calling && !_rejoining)
                 {
-                    // позвонили друг другу одновременно — соединяем
-                    _net.Send(Peer, new PacketWriter(Proto.Accept).U8(Proto.Version));
-                    BeginCall();
+                    // позвонили друг другу одновременно — соединяем по их сессии
+                    Session = sid;
+                    _peerVersion = ver;
+                    _net.Send(Peer, CallPacket(Proto.Accept));
+                    BeginCall(fresh: true);
+                }
+                else if (State == CallState.Waiting)
+                {
+                    // собеседник потерял звонок (например, переустановил программу) и звонит заново — соединяем сразу
+                    Session = sid;
+                    _peerVersion = ver;
+                    _net.Send(Peer, CallPacket(Proto.Accept));
+                    Resume(peerRestarted: true);
                 }
                 break;
             }
 
-            case Proto.Accept when from == Peer && State == CallState.Calling:
+            case Proto.Accept when from == Peer && State == CallState.Calling && !_rejoining:
             {
-                int ver = r.Remaining > 0 ? r.U8() : 1;
-                if (ver < Proto.Version)
+                var (ver, sid) = ReadVerSession(r);
+                if (ver < Proto.MinCompatible)
                 {
                     End(sendHangup: true, $"У {Names.Of(from)} старая версия SteamTalk — пусть перезапустит программу, она обновится");
                     return;
                 }
-                BeginCall();
+                _peerVersion = ver;
+                if (sid != 0) Session = sid;
+                BeginCall(fresh: true);
                 break;
             }
 
-            case Proto.Decline when from == Peer && State == CallState.Calling:
+            case Proto.Decline when from == Peer && State == CallState.Calling && !_rejoining:
                 End(sendHangup: false, $"{Names.Of(from)} отклонил(а) звонок или уже разговаривает");
                 break;
 
-            case Proto.Hangup when from == Peer && State != CallState.Idle:
-                End(sendHangup: false, State == CallState.Ringing
-                    ? $"{Names.Of(from)} отменил(а) звонок"
-                    : $"{Names.Of(from)} завершил(а) звонок");
+            case Proto.Hangup:
+            {
+                uint sid = r.Remaining >= 4 ? r.U32() : 0;
+                if (Rejoinable is { } rj && rj.Peer == from && (sid == 0 || sid == rj.Session))
+                {
+                    // мы вышли, а теперь и собеседник завершил — звонок окончен
+                    Rejoinable = null;
+                    ClearPersisted();
+                    CallEnded?.Invoke(new CallSummary(from, rj.Outgoing, true, DateTime.Now - rj.Started, "Звонок завершён"));
+                    StateChanged?.Invoke();
+                }
+                if (from == Peer && State != CallState.Idle)
+                {
+                    End(sendHangup: false, State == CallState.Ringing
+                        ? $"{Names.Of(from)} отменил(а) звонок"
+                        : $"{Names.Of(from)} завершил(а) звонок");
+                }
+                break;
+            }
+
+            case Proto.Leave:
+            {
+                var sid = r.U32();
+                if (from == Peer && sid == Session && State == CallState.InCall)
+                {
+                    StartWaiting(WaitReason.PeerLeft);
+                    PeerLeft?.Invoke(from);
+                }
+                else if (Rejoinable is { } rj && rj.Peer == from && rj.Session == sid)
+                {
+                    // вышли оба — звонок окончен
+                    Rejoinable = null;
+                    ClearPersisted();
+                    CallEnded?.Invoke(new CallSummary(from, rj.Outgoing, true, DateTime.Now - rj.Started, "Звонок завершён"));
+                    StateChanged?.Invoke();
+                }
+                break;
+            }
+
+            case Proto.Rejoin:
+            {
+                var (ver, sid) = ReadVerSession(r);
+                bool ours = from == Peer && sid == Session && State is CallState.Waiting or CallState.InCall;
+                if (!ours)
+                {
+                    _net.Send(from, new PacketWriter(Proto.RejoinDeny).U32(sid));
+                    break;
+                }
+                _peerVersion = ver;
+                _net.Send(from, CallPacket(Proto.RejoinAccept));
+                Resume(peerRestarted: true);
+                break;
+            }
+
+            case Proto.RejoinAccept when from == Peer && State == CallState.Calling && _rejoining:
+            {
+                var (ver, _) = ReadVerSession(r);
+                _peerVersion = ver;
+                _rejoining = false;
+                Rejoinable = null;
+                BeginCall(fresh: false);
+                PeerReturned?.Invoke(from);
+                Notice?.Invoke($"Вы вернулись в звонок с {Names.Of(from)}");
+                break;
+            }
+
+            case Proto.RejoinDeny when from == Peer && State == CallState.Calling && _rejoining:
+                _rejoining = false;
+                Rejoinable = null;
+                ClearPersisted();
+                Peer = default;
+                SetState(CallState.Idle);
+                Notice?.Invoke($"Звонок с {Names.Of(from)} уже завершён — можно позвонить заново");
+                break;
+
+            case Proto.Ping when from == Peer:
+                _lastPeerAlive = DateTime.Now;
                 break;
 
             case Proto.ScreenStart when from == Peer && State == CallState.InCall:
@@ -206,37 +400,75 @@ internal sealed class CallManager : IDisposable
 
     // ===================== Жизненный цикл =====================
 
-    private void BeginCall()
+    private void BeginCall(bool fresh)
     {
-        CallStarted = DateTime.Now;
+        if (fresh) CallStarted = DateTime.Now;
         Audio.Start(Peer); // микрофон стартует в фоне, предупреждения придут через Tick
-
         SteamFriends.SetPlayedWith(Peer);
         SetState(CallState.InCall);
+        Persist(force: true);
     }
 
-    private void End(bool sendHangup, string reason)
+    /// <summary>Собеседник вышел / пропала связь: звонок не рвём, ждём до 2 минут.</summary>
+    private void StartWaiting(WaitReason reason)
     {
-        if (State == CallState.Idle) return;
-        if (sendHangup) _net.Send(Peer, new PacketWriter(Proto.Hangup));
+        if (State != CallState.InCall) return;
+        WaitReason = reason;
+        WaitingSince = DateTime.Now;
+        StopScreenShare();
+        RemoteScreen.Stop();
+        RemoteAudio.Active = false;
+        ScreenChanged?.Invoke();
+        if (reason == WaitReason.PeerLeft) Audio.Stop(); // собеседник вышел — не шлём ему свой голос
+        SetState(CallState.Waiting);
+        Notice?.Invoke(reason == WaitReason.PeerLeft
+            ? $"{Names.Of(Peer)} вышел(а) из звонка — ждём 2 минуты, он(а) может вернуться"
+            : $"Связь с {Names.Of(Peer)} пропала — переподключаемся…");
+    }
 
-        var summary = new CallSummary(Peer, _outgoing, State == CallState.InCall,
-            State == CallState.InCall ? DateTime.Now - CallStarted : TimeSpan.Zero, reason);
+    /// <summary>Продолжить разговор после ожидания.</summary>
+    private void Resume(bool peerRestarted)
+    {
+        if (!Audio.Active) Audio.Start(Peer);            // после выхода собеседника микрофон был выключен
+        else if (peerRestarted) Audio.ResetIncoming();   // у собеседника новый поток голоса
+        bool wasWaiting = State == CallState.Waiting;
+        SetState(CallState.InCall);
+        if (wasWaiting)
+        {
+            PeerReturned?.Invoke(Peer);
+            Notice?.Invoke($"{Names.Of(Peer)} снова в звонке");
+        }
+    }
 
+    private void StopMedia()
+    {
         StopScreenShare();
         RemoteScreen.Stop();
         RemoteAudio.Active = false;
         RemoteAudio.Reset();
         Audio.Stop();
-        Peer = default;
-        SetState(CallState.Idle);
         ScreenChanged?.Invoke();
+    }
+
+    private void End(bool sendHangup, string reason)
+    {
+        if (State == CallState.Idle) return;
+        if (sendHangup) _net.Send(Peer, new PacketWriter(Proto.Hangup).U32(Session));
+
+        bool connected = State is CallState.InCall or CallState.Waiting || (_rejoining && State == CallState.Calling);
+        var summary = new CallSummary(Peer, _outgoing, connected, connected ? DateTime.Now - CallStarted : TimeSpan.Zero, reason);
+
+        StopMedia();
+        Peer = default;
+        _rejoining = false;
+        ClearPersisted();
+        SetState(CallState.Idle);
 
         Notice?.Invoke(reason);
         CallEnded?.Invoke(summary);
     }
 
-    /// <summary>Пинги и таймауты (вызывать из UI-таймера).</summary>
+    /// <summary>Пинги, таймауты, переподключение (вызывать из UI-таймера).</summary>
     public void Tick()
     {
         if (Audio.PendingWarning is { } w)
@@ -244,37 +476,145 @@ internal sealed class CallManager : IDisposable
             Audio.PendingWarning = null;
             if (State == CallState.InCall) Notice?.Invoke(w);
         }
-        if (State == CallState.Idle) return;
+
         var now = DateTime.Now;
+
+        // Звонок, в который можно вернуться, истёк
+        if (Rejoinable is { } rj && now > rj.Until && State == CallState.Idle)
+        {
+            Rejoinable = null;
+            ClearPersisted();
+            CallEnded?.Invoke(new CallSummary(rj.Peer, rj.Outgoing, true, rj.Until - HoldTime - rj.Started, "Звонок завершён"));
+            StateChanged?.Invoke();
+        }
+
+        if (State == CallState.Idle) return;
 
         if ((now - _lastPingSent).TotalSeconds >= 2)
         {
             _lastPingSent = now;
-            if (State == CallState.InCall) _net.Send(Peer, new PacketWriter(Proto.Ping), P2PSend.Unreliable);
-            else if (State == CallState.Calling) _net.Send(Peer, new PacketWriter(Proto.Call).U8(Proto.Version)); // повтор вызова
+            switch (State)
+            {
+                case CallState.InCall:
+                case CallState.Waiting when WaitReason == WaitReason.ConnectionLost:
+                    _net.Send(Peer, new PacketWriter(Proto.Ping), P2PSend.Unreliable);
+                    break;
+                case CallState.Calling when _rejoining:
+                    _net.Send(Peer, CallPacket(Proto.Rejoin));
+                    break;
+                case CallState.Calling:
+                    _net.Send(Peer, CallPacket(Proto.Call)); // повтор вызова
+                    break;
+            }
         }
 
-        var lastHeard = _net.LastSeen(Peer);
-        if (lastHeard < CallStarted) lastHeard = CallStarted;
-        var silent = now - lastHeard;
+        // Связь жива, если идут пинги звонка или голос (служебные пакеты присутствия не считаются)
+        var lastHeard = _lastPeerAlive > Audio.LastPacketIn ? _lastPeerAlive : Audio.LastPacketIn;
+        if (State is CallState.Ringing or CallState.Calling) lastHeard = _net.LastSeen(Peer);
+        var since = State == CallState.Waiting ? WaitingSince : CallStarted;
+        var silent = now - (lastHeard > since ? lastHeard : since);
 
-        if (State == CallState.InCall && silent.TotalSeconds > 10)
-            End(sendHangup: true, $"Связь с {Names.Of(Peer)} потеряна");
-        else if (State == CallState.Calling && (now - CallStarted).TotalSeconds > 40)
-            End(sendHangup: true, $"{Names.Of(Peer)} не отвечает");
-        else if (State == CallState.Ringing && silent.TotalSeconds > 8)
-            End(sendHangup: false, $"Пропущенный звонок от {Names.Of(Peer)}");
+        switch (State)
+        {
+            case CallState.InCall:
+                Persist(force: false);
+                if (silent > LostAfter && now - _stateSince > LostAfter) StartWaiting(WaitReason.ConnectionLost);
+                break;
+
+            case CallState.Waiting:
+                Persist(force: false);
+                // связь вернулась сама
+                if (WaitReason == WaitReason.ConnectionLost && now - lastHeard < TimeSpan.FromSeconds(2.5))
+                    Resume(peerRestarted: false);
+                else if (now - WaitingSince > HoldTime)
+                    End(sendHangup: true, WaitReason == WaitReason.PeerLeft
+                        ? $"{Names.Of(Peer)} не вернулся(ась) — звонок завершён"
+                        : $"Связь с {Names.Of(Peer)} не восстановилась — звонок завершён");
+                break;
+
+            case CallState.Calling when _rejoining:
+                if (now - _stateSince > TimeSpan.FromSeconds(15))
+                {
+                    _rejoining = false;
+                    Peer = default;
+                    SetState(CallState.Idle);
+                    Notice?.Invoke("Не удалось вернуться в звонок — собеседник не отвечает");
+                }
+                break;
+
+            case CallState.Calling:
+                if ((now - CallStarted).TotalSeconds > 40) End(sendHangup: true, $"{Names.Of(Peer)} не отвечает");
+                break;
+
+            case CallState.Ringing:
+                if (silent.TotalSeconds > 8) End(sendHangup: false, $"Пропущенный звонок от {Names.Of(Peer)}");
+                break;
+        }
     }
 
     private void SetState(CallState s)
     {
+        if (State != s) _stateSince = DateTime.Now;
         State = s;
         StateChanged?.Invoke();
     }
 
+    // ===================== Перезапуск программы =====================
+
+    /// <summary>Запомнить звонок на диске (раз в 15 с), чтобы вернуться после падения/перезапуска.</summary>
+    private void Persist(bool force)
+    {
+        if (!force && DateTime.Now - _lastPersist < TimeSpan.FromSeconds(15)) return;
+        _lastPersist = DateTime.Now;
+        _settings.ActiveCallPeer = Peer.Value;
+        _settings.ActiveCallSession = Session;
+        _settings.ActiveCallAlive = DateTime.Now;
+        _settings.ActiveCallStarted = CallStarted;
+        _settings.Save();
+    }
+
+    private void ClearPersisted()
+    {
+        if (_settings.ActiveCallPeer == 0) return;
+        _settings.ActiveCallPeer = 0;
+        _settings.ActiveCallSession = 0;
+        _settings.Save();
+    }
+
+    private void RestoreAfterRestart()
+    {
+        if (_settings.ActiveCallPeer == 0) return;
+        var until = _settings.ActiveCallAlive + HoldTime;
+        if (DateTime.Now < until)
+            Rejoinable = new RejoinInfo(_settings.ActiveCallPeer, _settings.ActiveCallSession, until, _settings.ActiveCallStarted, true);
+        else
+            ClearPersisted();
+    }
+
+    // ===================== Служебное =====================
+
+    private PacketWriter CallPacket(byte type) => new PacketWriter(type).U8(Proto.Version).U32(Session);
+
+    private static (int Ver, uint Session) ReadVerSession(PacketReader r)
+    {
+        int ver = r.Remaining > 0 ? r.U8() : 1;
+        uint sid = r.Remaining >= 4 ? r.U32() : 0;
+        return (ver, sid);
+    }
+
     public void Dispose()
     {
-        Hangup();
+        // Закрытие программы: собеседник останется ждать, а мы сможем вернуться после перезапуска
+        if (State is CallState.InCall or CallState.Waiting && _peerVersion >= 3)
+        {
+            _net.Send(Peer, new PacketWriter(Proto.Leave).U32(Session));
+            Persist(force: true);
+            StopMedia();
+        }
+        else if (State != CallState.Idle)
+        {
+            End(sendHangup: true, "Звонок завершён");
+        }
         Audio.Dispose();
         RemoteScreen.Dispose();
         RemoteAudio.Dispose();

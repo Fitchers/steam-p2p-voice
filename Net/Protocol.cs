@@ -5,8 +5,11 @@ namespace SteamCall.Net;
 /// <summary>Протокол SteamCall поверх Steam P2P. Первый байт пакета — его тип.</summary>
 internal static class Proto
 {
-    /// <summary>Версия протокола. 1 — голос Steam (v1.0.x), 2 — свой захват с эхоподавлением + Opus.</summary>
-    public const byte Version = 2;
+    /// <summary>Версия протокола. 1 — голос Steam (v1.0.x), 2 — свой захват + Opus, 3 — сессия звонка с возвратом.</summary>
+    public const byte Version = 3;
+
+    /// <summary>С какой версии протокола можно разговаривать (голос Opus появился в v2).</summary>
+    public const byte MinCompatible = 2;
 
     // Каналы Steam P2P
     public const int ChMain = 0;   // сигнализация, голос, чат, присутствие
@@ -14,13 +17,19 @@ internal static class Proto
     public const int ChFile = 2;   // данные файлов
 
     // --- Звонок ---
-    public const byte Call = 1;        // [ver]
-    public const byte Accept = 2;      // [ver]
+    public const byte Call = 1;        // [ver][session u32]
+    public const byte Accept = 2;      // [ver][session u32]
     public const byte Decline = 3;
     public const byte Hangup = 4;
     public const byte LegacyVoice = 5; // голос Steam из v1.0.x — игнорируем
     public const byte Ping = 6;
     public const byte Voice = 7;       // [seq u16][opus]
+
+    // --- Сессия звонка «как в Discord» (v3) ---
+    public const byte Leave = 12;        // [session u32] — вышел, но звонок живёт ещё 2 минуты
+    public const byte Rejoin = 13;       // [ver][session u32] — вернуться в звонок без повторного вызова
+    public const byte RejoinAccept = 14; // [ver][session u32]
+    public const byte RejoinDeny = 15;   // [session u32] — звонок уже завершён
 
     // --- Присутствие («есть ли у друга запущенный SteamCall», работает и в невидимке) ---
     public const byte Hello = 10;      // [ver]

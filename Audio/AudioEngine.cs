@@ -40,10 +40,15 @@ internal sealed class AudioEngine : IDisposable
     private VoiceProcessor? _proc;
 
     public bool Muted { get; set; }
+    public bool Active => _active;
     public bool EchoCancellation => _mic?.EchoCancellation == true;
     public bool NoiseSuppressionActive => _proc is { RnnAvailable: true, NoiseSuppression: true };
     public DateTime LastVoiceIn => new(Interlocked.Read(ref _lastVoiceInTicks));
     public DateTime LastVoiceOut => new(Interlocked.Read(ref _lastVoiceOutTicks));
+
+    /// <summary>Последний голосовой пакет от собеседника (любой, даже тихий) — признак живой связи.</summary>
+    public DateTime LastPacketIn => new(Interlocked.Read(ref _lastPacketInTicks));
+    private long _lastPacketInTicks;
 
     /// <summary>Шумоподавление RNNoise (как в Discord).</summary>
     public bool NoiseSuppression { get; set; } = true;
@@ -185,9 +190,21 @@ internal sealed class AudioEngine : IDisposable
 
     // ---------- Приём (сетевой поток) ----------
 
+    /// <summary>Собеседник вернулся в звонок с новым потоком (нумерация с нуля) — начинаем приём заново.</summary>
+    public void ResetIncoming()
+    {
+        lock (_decLock)
+        {
+            _lastSeqIn = -1;
+            _dec?.ResetState();
+        }
+        _playback.Clear();
+    }
+
     private void OnVoicePacket(SteamId from, byte[] data)
     {
         if (!_active || from != _peer || data.Length < 4) return;
+        Interlocked.Exchange(ref _lastPacketInTicks, DateTime.Now.Ticks);
 
         lock (_decLock)
         {

@@ -32,6 +32,12 @@ internal sealed class Settings
 
     public int PeerVolume(ulong id) => PeerVolumes.TryGetValue(id, out var v) ? v : 100;
 
+    /// <summary>Текущий звонок — чтобы вернуться в него после перезапуска/падения программы (2 минуты).</summary>
+    public ulong ActiveCallPeer { get; set; }
+    public uint ActiveCallSession { get; set; }
+    public DateTime ActiveCallAlive { get; set; }
+    public DateTime ActiveCallStarted { get; set; }
+
     public static Settings Load()
     {
         try
