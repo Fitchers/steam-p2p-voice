@@ -5,8 +5,8 @@ namespace SteamCall.Net;
 /// <summary>Протокол SteamCall поверх Steam P2P. Первый байт пакета — его тип.</summary>
 internal static class Proto
 {
-    /// <summary>Версия протокола. 1 — голос Steam (v1.0.x), 2 — свой захват + Opus, 3 — сессия звонка с возвратом, 4 — камера и курсор на трансляции.</summary>
-    public const byte Version = 4;
+    /// <summary>Версия протокола. 1 — голос Steam (v1.0.x), 2 — свой захват + Opus, 3 — сессия звонка с возвратом, 4 — камера и курсор на трансляции, 5 — удалённое управление.</summary>
+    public const byte Version = 5;
 
     /// <summary>С какой версии протокола можно разговаривать (голос Opus появился в v2).</summary>
     public const byte MinCompatible = 2;
@@ -56,6 +56,16 @@ internal static class Proto
     public const byte CameraFrame = 50; // [frame u32][jpeg] — канал ChCamera
     public const byte CameraAck = 51;   // [frame u32] — канал ChCamera
     public const byte CameraStop = 52;  // основной канал
+
+    // --- Удалённое управление (v5): только с разрешения показывающего экран ---
+    public const byte ControlRequest = 60; // зритель просит управление
+    public const byte ControlGrant = 61;   // показывающий разрешил
+    public const byte ControlDeny = 62;    // отказал
+    public const byte ControlRevoke = 63;  // любая сторона: управление закончено
+    public const byte InputMouse = 64;     // [kind u8][x u16][y u16][data i16] kind: 0 move,1 down,2 up,3 wheel,4 hwheel
+    public const byte InputKey = 65;       // [vk u16][up u8]
+    public const byte InputChar = 66;      // [utf16 u16] — печать символа (независимо от раскладки)
+    public const byte ClipboardText = 67;  // [utf8] — общий текстовый буфер обмена
 
     // --- Файлы ---
     public const byte FileOffer = 40;    // [id u32][size i64][name utf8]

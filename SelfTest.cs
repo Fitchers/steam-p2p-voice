@@ -141,6 +141,44 @@ internal static class SelfTest
         File.WriteAllText(reportPath, sb.ToString());
     }
 
+    /// <summary>
+    /// Удалённый ввод: печать через SendInput в СВОЁ окно (только если оно точно активно — иначе пропускаем,
+    /// чтобы не напечатать в чужую программу). Мышь не трогаем.
+    /// </summary>
+    public static void RunInput(string reportPath)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine($"[input] sizeof(INPUT) ok: {InputInjectorProbe.SizeOk()}");
+        using var form = new Form { Text = "SteamTalk input test", StartPosition = FormStartPosition.CenterScreen, Size = new Size(400, 120), TopMost = true };
+        var box = new TextBox { Dock = DockStyle.Fill };
+        form.Controls.Add(box);
+        form.Shown += async (_, _) =>
+        {
+            form.Activate();
+            box.Focus();
+            await Task.Delay(400);
+            if (GetForegroundWindow() != form.Handle)
+            {
+                sb.AppendLine("[input] SKIPPED: test window did not become active (won't type into other apps)");
+                form.Close();
+                return;
+            }
+            var inj = new InputInjector(System.Windows.Forms.Screen.PrimaryScreen!.Bounds);
+            foreach (var c in "Привет, test 123!") inj.Char(c);
+            // Ctrl+A, затем Backspace — выделить всё и стереть, затем напечатать снова
+            inj.Key(0x11, false); inj.Key(0x41, false); inj.Key(0x41, true); inj.Key(0x11, true);
+            inj.Key(0x08, false); inj.Key(0x08, true);
+            foreach (var c in "ok") inj.Char(c);
+            await Task.Delay(400);
+            sb.AppendLine($"[input] typed text in own window: '{box.Text}' (expected 'ok')");
+            form.Close();
+        };
+        Application.Run(form);
+        File.WriteAllText(reportPath, sb.ToString());
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+
     public static void Run(string reportPath)
     {
         var sb = new StringBuilder();
@@ -242,6 +280,15 @@ internal static class SelfTest
 
             Log($"[screen] {bounds.Width}x{bounds.Height} -> {encoder.Width}x{encoder.Height}; keyframe: {keyTiles} tiles, {key.Count} chunks, {keyBytes / 1024} KB, encode {t1} ms, decode {t2 - t1} ms");
             Log($"[screen] next frame: {deltaTiles} changed tiles, {delta.Sum(c => c.Length) / 1024} KB, encode {t3} ms; max chunk {key.Max(c => c.Length) / 1024} KB");
+
+            // Скорость: 60 кадров подряд (спокойный экран) и 10 «полностью новых» (как видео)
+            sw.Restart();
+            for (uint i = 0; i < 60; i++) encoder.EncodeFrame(10 + i, keyframe: false, out _);
+            var calmFps = 60 / sw.Elapsed.TotalSeconds;
+            sw.Restart();
+            for (uint i = 0; i < 10; i++) encoder.EncodeFrame(100 + i, keyframe: true, out _);
+            var fullFps = 10 / sw.Elapsed.TotalSeconds;
+            Log($"[screen] encoder speed: calm screen {calmFps:0} fps, full change (keyframe q70) {fullFps:0} fps — target 30");
             lock (decoder.Lock) Log($"[screen] decoded canvas: {decoder.Canvas!.Width}x{decoder.Canvas.Height}");
         }
         catch (Exception e) { Log("[screen] FAILED: " + e); }

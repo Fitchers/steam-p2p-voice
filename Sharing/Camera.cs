@@ -50,8 +50,8 @@ internal static class Cameras
 internal sealed class CameraSender : IDisposable
 {
     private const int MaxWidth = 640;
-    private const int MaxFps = 20;
-    private const int Window = 2;
+    private const int MaxFps = 30;
+    private const int Window = 3;
     private const long Quality = 60;
 
     private readonly Transport _net;

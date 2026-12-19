@@ -13,7 +13,8 @@ internal sealed class ScreenEncoder : IDisposable
     public const int Tile = 128;
     private const int MaxWidth = 1920;
     private const int ChunkTarget = 48 * 1024;
-    private const long JpegQuality = 70;
+    private const long JpegQuality = 70;      // спокойный экран: чёткий текст
+    private const long JpegQualityMotion = 50; // меняется больше 40% экрана (видео, игра): быстрее и легче
 
     private readonly Rectangle _src;
     private readonly Bitmap _capture;
@@ -64,7 +65,9 @@ internal sealed class ScreenEncoder : IDisposable
         // Параллельное JPEG-кодирование плиток (из _prev — это уже текущий кадр)
         var frame = _prev;
         var encoded = new byte[tiles.Count][];
-        Parallel.For(0, tiles.Count, i => encoded[i] = EncodeTile(frame!, tiles[i]));
+        int totalTiles = ((Width + Tile - 1) / Tile) * ((Height + Tile - 1) / Tile);
+        long quality = !keyframe && tiles.Count > totalTiles * 0.4 ? JpegQualityMotion : JpegQuality;
+        Parallel.For(0, tiles.Count, i => encoded[i] = EncodeTile(frame!, tiles[i], quality));
 
         // Упаковка в пакеты
         var chunks = new List<byte[]>();
@@ -123,7 +126,7 @@ internal sealed class ScreenEncoder : IDisposable
         return false;
     }
 
-    private byte[] EncodeTile(byte[] frame, Rectangle r)
+    private byte[] EncodeTile(byte[] frame, Rectangle r, long quality)
     {
         using var bmp = new Bitmap(r.Width, r.Height, PixelFormat.Format32bppRgb);
         var data = bmp.LockBits(new Rectangle(0, 0, r.Width, r.Height), ImageLockMode.WriteOnly, PixelFormat.Format32bppRgb);
@@ -136,7 +139,7 @@ internal sealed class ScreenEncoder : IDisposable
 
         using var ms = new MemoryStream();
         using var p = new EncoderParameters(1);
-        p.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, JpegQuality);
+        p.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, quality);
         bmp.Save(ms, JpegCodec, p);
         return ms.ToArray();
     }

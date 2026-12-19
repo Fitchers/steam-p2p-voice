@@ -105,6 +105,10 @@ internal sealed class MainForm : Form
             _call.PointerMoved += (x, y) => Overlay()?.MovePointer(x, y);
             _call.PointerHidden += () => _overlay?.HidePointer();
             _call.PointerPinged += (x, y) => Overlay()?.Ping(x, y);
+            _call.ControlRequested += OnControlRequested;
+            _call.ControlGrantChanged += OnControlGrantChanged;
+            _call.ViewerControlChanged += () => _viewer?.SetControlState(_call.ViewerControl);
+            _call.ClipboardFromPeer += OnClipboardFromPeer;
             _call.Audio.NoiseSuppression = _settings.NoiseSuppression;
             _call.Audio.NoiseGate = _settings.NoiseGate;
             SteamFriends.OnPersonaStateChange += _ => _lastFriendsRefresh = DateTime.MinValue;
@@ -1164,6 +1168,12 @@ internal sealed class MainForm : Form
         _viewer.PointerMoved += (x, y) => _call.SendPointerMove(x, y);
         _viewer.PointerLeft += () => _call.SendPointerHide();
         _viewer.PointerClicked += (x, y) => _call.SendPointerPing(x, y);
+        _viewer.ControlButtonClicked += OnViewerControlClicked;
+        _viewer.InputMouse += (k, x, y, d) => _call.SendMouse(k, x, y, d);
+        _viewer.InputKey += (vk, up) => _call.SendKey(vk, up);
+        _viewer.InputChar += c => _call.SendChar(c);
+        _viewer.PasteRequested += SendMyClipboard;
+        _viewer.SetControlState(_call.ViewerControl);
         _viewer.FormClosed += (_, _) =>
         {
             _viewer = null;
@@ -1225,6 +1235,73 @@ internal sealed class MainForm : Form
         if (_overlay == null || _overlay.IsDisposed)
             _overlay = new PointerOverlay(_call.SharedScreenBounds, Names.Of(_call.Peer));
         return _overlay;
+    }
+
+    // ===================== Удалённое управление =====================
+
+    private ControlBar? _controlBar;
+    private ConsentForm? _consent;
+
+    /// <summary>Собеседник просит управление — спрашиваем (окно поверх всего, само отклонится через 30 с).</summary>
+    private void OnControlRequested(SteamId from)
+    {
+        if (_call == null || _consent != null) return;
+        _sounds.Play(Sounds.Kind.Message);
+        FlashTaskbar();
+        _consent = new ConsentForm(Names.Of(from));
+        _consent.FormClosed += (_, _) =>
+        {
+            var allowed = _consent?.Allowed == true;
+            _consent = null;
+            if (_call == null || !_call.SharingScreen) return;
+            if (allowed) _call.GrantControl();
+            else _call.DenyControl();
+        };
+        _consent.Show();
+        _consent.Activate();
+    }
+
+    /// <summary>Управление дали/забрали — показать или убрать красную плашку сверху экрана.</summary>
+    private void OnControlGrantChanged()
+    {
+        if (_call is { ControlGranted: true })
+        {
+            if (_controlBar != null) return;
+            _controlBar = new ControlBar(_call.SharedScreenBounds, Names.Of(_call.Peer));
+            _controlBar.RevokeClicked += () => _call.RevokeControl(notifyPeer: true, reason: "Вы забрали управление");
+            _controlBar.ClipboardChanged += text => _call.OnLocalClipboard(text);
+            _controlBar.Show();
+            ShowNotice($"{Names.Of(_call.Peer)} управляет вашим компьютером. Забрать — красная плашка сверху экрана");
+        }
+        else
+        {
+            var bar = _controlBar;
+            _controlBar = null;
+            bar?.Close();
+        }
+    }
+
+    /// <summary>Зритель: текст из буфера собеседника → в свой буфер.</summary>
+    private void OnClipboardFromPeer(string text)
+    {
+        try
+        {
+            if (_call is { ControlGranted: true }) { if (text.Length > 0) Clipboard.SetText(text); }
+            else if (text.Length > 0) { Clipboard.SetText(text); ShowNotice("Текст из его буфера обмена скопирован к вам"); }
+        }
+        catch { /* буфер занят другой программой */ }
+    }
+
+    private void OnViewerControlClicked()
+    {
+        if (_call == null) return;
+        if (_call.ViewerControl == CallManager.ViewerControlState.None) _call.RequestControl();
+        else _call.StopControl();
+    }
+
+    private void SendMyClipboard()
+    {
+        try { if (Clipboard.ContainsText()) _call?.SendClipboard(Clipboard.GetText()); } catch { }
     }
 
     private void CloseOverlay()

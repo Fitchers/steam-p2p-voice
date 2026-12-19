@@ -55,7 +55,7 @@ internal sealed class VideoPanel : Control
     {
         var g = e.Graphics;
         g.Clear(Color.Black);
-        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
+        g.InterpolationMode = InterpolationMode.Bilinear;
         g.PixelOffsetMode = PixelOffsetMode.Half;
         var area = ClientRectangle;
 

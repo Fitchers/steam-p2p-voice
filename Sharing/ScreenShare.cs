@@ -11,8 +11,8 @@ namespace SteamCall.Sharing;
 /// </summary>
 internal sealed class ScreenSender : IDisposable
 {
-    private const int MaxFps = 15;
-    private const int Window = 2;
+    private const int MaxFps = 30;
+    private const int Window = 4;
 
     private readonly Transport _net;
     private readonly SteamId _peer;
