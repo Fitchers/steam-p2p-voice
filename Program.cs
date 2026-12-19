@@ -25,6 +25,8 @@ internal static class Program
         if (st >= 0 && st + 1 < args.Length) { SelfTest.Run(args[st + 1]); return; }
         var sv = Array.IndexOf(args, "--selftest-vad");
         if (sv >= 0 && sv + 2 < args.Length) { SelfTest.RunVad(args[sv + 1], args[sv + 2]); return; }
+        var sc = Array.IndexOf(args, "--selftest-camera");
+        if (sc >= 0 && sc + 1 < args.Length) { SelfTest.RunCamera(args[sc + 1]); return; }
 
         // --demo: интерфейс с тестовыми данными, без Steam
         var demo = args.Contains("--demo");

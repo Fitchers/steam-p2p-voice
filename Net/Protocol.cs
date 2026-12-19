@@ -5,8 +5,8 @@ namespace SteamCall.Net;
 /// <summary>Протокол SteamCall поверх Steam P2P. Первый байт пакета — его тип.</summary>
 internal static class Proto
 {
-    /// <summary>Версия протокола. 1 — голос Steam (v1.0.x), 2 — свой захват + Opus, 3 — сессия звонка с возвратом.</summary>
-    public const byte Version = 3;
+    /// <summary>Версия протокола. 1 — голос Steam (v1.0.x), 2 — свой захват + Opus, 3 — сессия звонка с возвратом, 4 — камера и курсор на трансляции.</summary>
+    public const byte Version = 4;
 
     /// <summary>С какой версии протокола можно разговаривать (голос Opus появился в v2).</summary>
     public const byte MinCompatible = 2;
@@ -15,6 +15,7 @@ internal static class Proto
     public const int ChMain = 0;   // сигнализация, голос, чат, присутствие
     public const int ChScreen = 1; // данные демонстрации экрана
     public const int ChFile = 2;   // данные файлов
+    public const int ChCamera = 3; // кадры камеры
 
     // --- Звонок ---
     public const byte Call = 1;        // [ver][session u32]
@@ -45,6 +46,16 @@ internal static class Proto
     public const byte ScreenChunk = 32; // [frame u32][chunk u16][last u8][tiles…]
     public const byte ScreenAck = 33;   // [frame u32][chunk u16]
     public const byte ScreenAudio = 34; // [seq u16][opus stereo 48k] — звук трансляции
+
+    // --- Курсор зрителя на рабочем столе показывающего (v4) ---
+    public const byte PointerMove = 35; // [x u16][y u16] — доли экрана 0…65535, ненадёжно ~30 Гц
+    public const byte PointerHide = 36;
+    public const byte PointerPing = 37; // [x u16][y u16] — щелчок: «смотри сюда»
+
+    // --- Камера (v4) ---
+    public const byte CameraFrame = 50; // [frame u32][jpeg] — канал ChCamera
+    public const byte CameraAck = 51;   // [frame u32] — канал ChCamera
+    public const byte CameraStop = 52;  // основной канал
 
     // --- Файлы ---
     public const byte FileOffer = 40;    // [id u32][size i64][name utf8]

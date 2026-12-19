@@ -47,6 +47,10 @@ internal sealed class CallManager : IDisposable
     public AudioEngine Audio { get; }
     public ScreenReceiver RemoteScreen { get; }
     public StreamAudioReceiver RemoteAudio { get; } = new();
+    public CameraReceiver RemoteCamera { get; }
+
+    /// <summary>Границы экрана, который я показываю (для курсора собеседника).</summary>
+    public Rectangle SharedScreenBounds { get; private set; }
 
     public CallState State { get; private set; } = CallState.Idle;
     public WaitReason WaitReason { get; private set; }
@@ -75,6 +79,10 @@ internal sealed class CallManager : IDisposable
     public event Action<CallSummary>? CallEnded;
     public event Action<SteamId>? PeerLeft;
     public event Action<SteamId>? PeerReturned;
+    public event Action? CameraChanged;
+    public event Action<double, double>? PointerMoved;
+    public event Action? PointerHidden;
+    public event Action<double, double>? PointerPinged;
 
     public CallManager(Transport net, Settings settings)
     {
@@ -82,10 +90,16 @@ internal sealed class CallManager : IDisposable
         _settings = settings;
         Audio = new AudioEngine(net);
         RemoteScreen = new ScreenReceiver(net);
+        RemoteCamera = new CameraReceiver(net);
 
         _net.ControlReceived += OnControl;
         _net.ScreenDataReceived += OnScreenData;
         _net.StreamAudioReceived += (from, data) => RemoteAudio.OnPacket(from, data);
+        _net.CameraDataReceived += (from, data) =>
+        {
+            if (data[0] == Proto.CameraFrame) RemoteCamera.OnData(from, data);
+            else if (data[0] == Proto.CameraAck && from == Peer) _camera?.OnAck();
+        };
         _net.ConnectionFailed += id =>
         {
             if (id == Peer && State == CallState.InCall) StartWaiting(WaitReason.ConnectionLost);
@@ -198,9 +212,69 @@ internal sealed class CallManager : IDisposable
 
     public void ToggleMute() => Audio.Muted = !Audio.Muted;
 
+    // ===================== Камера =====================
+
+    private CameraSender? _camera;
+    private bool _cameraStarting;
+
+    public bool CameraOn => _camera != null;
+    public CameraSender? LocalCamera => _camera;
+    public bool PeerSupportsVideo => _peerVersion >= 4;
+
+    public async Task StartCameraAsync(FlashCap.CaptureDeviceDescriptor device)
+    {
+        if (State != CallState.InCall || _camera != null || _cameraStarting) return;
+        if (!PeerSupportsVideo) Notice?.Invoke($"У {Names.Of(Peer)} старая версия SteamTalk — он(а) не увидит камеру, пока программа не обновится");
+        _cameraStarting = true;
+        try
+        {
+            var cam = await CameraSender.StartAsync(_net, Peer, device);
+            if (State != CallState.InCall) { cam.Dispose(); return; }
+            _camera = cam;
+            CameraChanged?.Invoke();
+        }
+        catch (Exception e)
+        {
+            Notice?.Invoke("Камера не включилась: " + e.Message + " (может быть занята другой программой)");
+        }
+        finally { _cameraStarting = false; }
+    }
+
+    public void StopCamera()
+    {
+        var c = _camera;
+        if (c == null) return;
+        _camera = null;
+        c.Dispose();
+        CameraChanged?.Invoke();
+    }
+
+    // ===================== Курсор на трансляции =====================
+
+    /// <summary>Мой курсор над трансляцией собеседника (доли 0…1).</summary>
+    public void SendPointerMove(double nx, double ny)
+    {
+        if (State == CallState.InCall && RemoteScreen.Active)
+            _net.Send(Peer, new PacketWriter(Proto.PointerMove).U16(Frac(nx)).U16(Frac(ny)), P2PSend.Unreliable);
+    }
+
+    public void SendPointerHide()
+    {
+        if (State == CallState.InCall) _net.Send(Peer, new PacketWriter(Proto.PointerHide), P2PSend.Unreliable);
+    }
+
+    public void SendPointerPing(double nx, double ny)
+    {
+        if (State == CallState.InCall && RemoteScreen.Active)
+            _net.Send(Peer, new PacketWriter(Proto.PointerPing).U16(Frac(nx)).U16(Frac(ny)));
+    }
+
+    private static ushort Frac(double v) => (ushort)Math.Round(Math.Clamp(v, 0, 1) * 65535);
+
     public void StartScreenShare(Rectangle screenBounds, bool withAudio)
     {
         if (State != CallState.InCall || _screenSender != null) return;
+        SharedScreenBounds = screenBounds;
         _screenSender = new ScreenSender(_net, Peer, screenBounds);
         _screenSender.Error += msg => Notice?.Invoke(msg);
 
@@ -382,6 +456,23 @@ internal sealed class CallManager : IDisposable
                 break;
             }
 
+            case Proto.CameraStop when from == Peer:
+                RemoteCamera.Clear();
+                CameraChanged?.Invoke();
+                break;
+
+            case Proto.PointerMove when from == Peer && SharingScreen && r.Remaining >= 4:
+                PointerMoved?.Invoke(r.U16() / 65535.0, r.U16() / 65535.0);
+                break;
+
+            case Proto.PointerHide when from == Peer:
+                PointerHidden?.Invoke();
+                break;
+
+            case Proto.PointerPing when from == Peer && SharingScreen && r.Remaining >= 4:
+                PointerPinged?.Invoke(r.U16() / 65535.0, r.U16() / 65535.0);
+                break;
+
             case Proto.ScreenStop when from == Peer:
                 RemoteScreen.Stop();
                 RemoteAudio.Active = false;
@@ -402,6 +493,13 @@ internal sealed class CallManager : IDisposable
 
     private void BeginCall(bool fresh)
     {
+        RemoteCamera.Peer = Peer;
+        RemoteCamera.Enabled = true;
+        BeginCallCore(fresh);
+    }
+
+    private void BeginCallCore(bool fresh)
+    {
         if (fresh) CallStarted = DateTime.Now;
         Audio.Start(Peer); // микрофон стартует в фоне, предупреждения придут через Tick
         SteamFriends.SetPlayedWith(Peer);
@@ -419,7 +517,8 @@ internal sealed class CallManager : IDisposable
         RemoteScreen.Stop();
         RemoteAudio.Active = false;
         ScreenChanged?.Invoke();
-        if (reason == WaitReason.PeerLeft) Audio.Stop(); // собеседник вышел — не шлём ему свой голос
+        if (reason == WaitReason.PeerLeft) { Audio.Stop(); StopCamera(); } // собеседник вышел — не шлём ему голос и видео
+        RemoteCamera.Clear();
         SetState(CallState.Waiting);
         Notice?.Invoke(reason == WaitReason.PeerLeft
             ? $"{Names.Of(Peer)} вышел(а) из звонка — ждём 2 минуты, он(а) может вернуться"
@@ -447,6 +546,9 @@ internal sealed class CallManager : IDisposable
         RemoteAudio.Active = false;
         RemoteAudio.Reset();
         Audio.Stop();
+        StopCamera();
+        RemoteCamera.Enabled = false;
+        RemoteCamera.Clear();
         ScreenChanged?.Invoke();
     }
 
@@ -618,6 +720,7 @@ internal sealed class CallManager : IDisposable
         Audio.Dispose();
         RemoteScreen.Dispose();
         RemoteAudio.Dispose();
+        RemoteCamera.Dispose();
     }
 }
 

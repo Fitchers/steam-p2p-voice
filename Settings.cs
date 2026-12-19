@@ -27,6 +27,9 @@ internal sealed class Settings
     /// <summary>Громкость каждого собеседника, % (по умолчанию 100).</summary>
     public Dictionary<ulong, int> PeerVolumes { get; set; } = new();
 
+    /// <summary>Последняя выбранная камера.</summary>
+    public string? CameraName { get; set; }
+
     /// <summary>Громкость звука трансляции, %.</summary>
     public int StreamVolume { get; set; } = 100;
 

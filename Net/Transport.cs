@@ -16,6 +16,7 @@ internal sealed class Transport : IDisposable
     public event Action<SteamId, byte[]>? StreamAudioReceived; // сетевой поток
     public event Action<SteamId, byte[]>? ScreenDataReceived; // сетевой поток
     public event Action<SteamId, byte[]>? FileDataReceived;   // сетевой поток
+    public event Action<SteamId, byte[]>? CameraDataReceived; // сетевой поток
     public event Action<SteamId, PacketReader>? ControlReceived; // UI-поток (из Dispatch)
     public event Action<SteamId>? ConnectionFailed;           // UI-поток
 
@@ -72,6 +73,7 @@ internal sealed class Transport : IDisposable
                 Pump(Proto.ChMain);
                 Pump(Proto.ChScreen);
                 Pump(Proto.ChFile);
+                Pump(Proto.ChCamera);
             }
             catch { }
             Thread.Sleep(2);
@@ -93,6 +95,7 @@ internal sealed class Transport : IDisposable
                 {
                     case Proto.ChScreen: ScreenDataReceived?.Invoke(p.SteamId, p.Data); break;
                     case Proto.ChFile: FileDataReceived?.Invoke(p.SteamId, p.Data); break;
+                    case Proto.ChCamera: CameraDataReceived?.Invoke(p.SteamId, p.Data); break;
                     default:
                         if (p.Data[0] == Proto.Voice) VoiceReceived?.Invoke(p.SteamId, p.Data);
                         else if (p.Data[0] == Proto.ScreenAudio) StreamAudioReceived?.Invoke(p.SteamId, p.Data);

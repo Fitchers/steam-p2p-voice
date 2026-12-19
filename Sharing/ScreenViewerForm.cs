@@ -18,8 +18,17 @@ internal sealed class ScreenViewerForm : Form
     private FormWindowState _prevState;
     private FormBorderStyle _prevBorder;
     private bool _fullscreen;
+    private Rectangle _imageRect;
+    private bool _pointerOn = true;
+    private DateTime _lastPointerSent;
+    private readonly Button _pointerBtn = new();
 
     public event Action<int>? VolumeChanged;
+
+    /// <summary>Курсор зрителя: доли картинки 0…1 (движение, уход мыши, щелчок-«пинг»).</summary>
+    public event Action<double, double>? PointerMoved;
+    public event Action? PointerLeft;
+    public event Action<double, double>? PointerClicked;
 
     public ScreenViewerForm(ScreenReceiver receiver, StreamAudioReceiver audio, string peerName, int volume)
     {
@@ -37,6 +46,9 @@ internal sealed class ScreenViewerForm : Form
         _canvas.Dock = DockStyle.Fill;
         _canvas.Paint += PaintCanvas;
         _canvas.DoubleClick += (_, _) => ToggleFullscreen();
+        _canvas.MouseMove += (_, e) => SendPointer(e.Location, click: false);
+        _canvas.MouseLeave += (_, _) => { if (_pointerOn) PointerLeft?.Invoke(); };
+        _canvas.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) SendPointer(e.Location, click: true); };
 
         _bar.Dock = DockStyle.Bottom;
         _bar.Height = 40;
@@ -56,6 +68,13 @@ internal sealed class ScreenViewerForm : Form
         _audioState.ForeColor = Theme.TextDim;
         _audioState.Font = Theme.Small;
         _bar.Controls.Add(_audioState);
+        Theme.StyleButton(_pointerBtn, Theme.Grey);
+        _pointerBtn.Dock = DockStyle.Right;
+        _pointerBtn.Width = 190;
+        _pointerBtn.Font = Theme.Small;
+        _pointerBtn.Click += (_, _) => { _pointerOn = !_pointerOn; UpdatePointerBtn(); if (!_pointerOn) PointerLeft?.Invoke(); };
+        UpdatePointerBtn();
+        _bar.Controls.Add(_pointerBtn);
         _bar.Controls.Add(_volume);
 
         Controls.Add(_canvas);
@@ -97,11 +116,31 @@ internal sealed class ScreenViewerForm : Form
             double k = Math.Min((double)area.Width / canvas.Width, (double)area.Height / canvas.Height);
             int w = (int)(canvas.Width * k), h = (int)(canvas.Height * k);
             var dst = new Rectangle(area.X + (area.Width - w) / 2, area.Y + (area.Height - h) / 2, w, h);
+            _imageRect = dst;
 
             g.InterpolationMode = k < 1 ? InterpolationMode.HighQualityBilinear : InterpolationMode.NearestNeighbor;
             g.PixelOffsetMode = PixelOffsetMode.Half;
             g.DrawImage(canvas, dst);
         }
+    }
+
+    private void UpdatePointerBtn()
+    {
+        _pointerBtn.Text = _pointerOn ? "🖱  Мой курсор у него: вкл" : "🖱  Мой курсор у него: выкл";
+        Theme.Recolor(_pointerBtn, _pointerOn ? Theme.Green : Theme.Grey);
+    }
+
+    /// <summary>Позиция мыши над картинкой → доли 0…1 → собеседнику (не чаще 30 раз в секунду).</summary>
+    private void SendPointer(Point p, bool click)
+    {
+        if (!_pointerOn || _imageRect.Width <= 0 || _imageRect.Height <= 0) return;
+        if (!_imageRect.Contains(p)) { if (!click) PointerLeft?.Invoke(); return; }
+        double nx = (p.X - _imageRect.X) / (double)_imageRect.Width;
+        double ny = (p.Y - _imageRect.Y) / (double)_imageRect.Height;
+        if (click) { PointerClicked?.Invoke(nx, ny); return; }
+        if (DateTime.Now - _lastPointerSent < TimeSpan.FromMilliseconds(33)) return;
+        _lastPointerSent = DateTime.Now;
+        PointerMoved?.Invoke(nx, ny);
     }
 
     private void ToggleFullscreen()

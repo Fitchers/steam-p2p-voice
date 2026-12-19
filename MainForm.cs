@@ -40,6 +40,7 @@ internal sealed class MainForm : Form
     private int _hoverIndex = -1;
     private ulong _selected;
     private ScreenViewerForm? _viewer;
+    private PointerOverlay? _overlay;
 
     // --- трей ---
     private readonly NotifyIcon _tray = new();
@@ -71,11 +72,12 @@ internal sealed class MainForm : Form
     private readonly Label _meTalk = new();
     private readonly Label _peerTalk = new();
     private readonly FlowLayoutPanel _headerButtons = new();
-    private readonly Button _hEnd = new(), _hAccept = new(), _hScreen = new(), _hMute = new(), _hVolume = new(), _hCall = new();
+    private readonly Button _hEnd = new(), _hAccept = new(), _hScreen = new(), _hCamera = new(), _hMute = new(), _hVolume = new(), _hCall = new();
     private readonly Panel _screenBanner = new();
     private readonly Label _screenBannerText = new();
     private readonly Button _screenBannerBtn = new();
     private readonly ChatView _chatView = new();
+    private readonly VideoPanel _videoPanel = new();
     private readonly Panel _inputPanel = new();
     private readonly TextBox _input = new();
     private readonly Button _sendBtn = new();
@@ -99,6 +101,10 @@ internal sealed class MainForm : Form
             _call.CallEnded += OnCallEnded;
             _call.PeerLeft += _ => _sounds.Play(Sounds.Kind.Hangup);
             _call.PeerReturned += _ => _sounds.Play(Sounds.Kind.Message);
+            _call.CameraChanged += UpdateCallUi;
+            _call.PointerMoved += (x, y) => Overlay()?.MovePointer(x, y);
+            _call.PointerHidden += () => _overlay?.HidePointer();
+            _call.PointerPinged += (x, y) => Overlay()?.Ping(x, y);
             _call.Audio.NoiseSuppression = _settings.NoiseSuppression;
             _call.Audio.NoiseGate = _settings.NoiseGate;
             SteamFriends.OnPersonaStateChange += _ => _lastFriendsRefresh = DateTime.MinValue;
@@ -292,7 +298,7 @@ internal sealed class MainForm : Form
         _headerButtons.WrapContents = false;
         _headerButtons.Padding = new Padding(0, 22, 12, 0);
         _headerButtons.BackColor = T.BgDark;
-        foreach (var (b, c) in new[] { (_hEnd, T.Red), (_hAccept, T.Green), (_hScreen, T.Grey), (_hMute, T.Grey), (_hVolume, T.Grey), (_hCall, T.Green) })
+        foreach (var (b, c) in new[] { (_hEnd, T.Red), (_hAccept, T.Green), (_hScreen, T.Grey), (_hCamera, T.Grey), (_hMute, T.Grey), (_hVolume, T.Grey), (_hCall, T.Green) })
         {
             T.StyleButton(b, c);
             b.Height = 38;
@@ -315,6 +321,11 @@ internal sealed class MainForm : Form
         _hEnd.Click += (_, _) => OnEndButton();
         _hMute.Click += (_, _) => { _call?.ToggleMute(); UpdateCallUi(); };
         _hScreen.Click += (_, _) => ToggleScreenShare();
+        _hCamera.Width = 170;
+        _hCamera.Click += (_, _) => ToggleCamera();
+        _videoPanel.Dock = DockStyle.Top;
+        _videoPanel.Visible = false;
+        _videoPanel.SizeToggled += () => _videoPanel.Height = Scale(_videoPanel.Big ? 520 : 300);
 
         _convHeader.Controls.AddRange([_headerButtons, _peerAvatar, _peerName, _starBtn, _peerStatus, _meTalk, _peerTalk]);
         _peerName.SizeChanged += (_, _) => _starBtn.Location = new Point(_peerName.Right + 4, 14);
@@ -398,6 +409,7 @@ internal sealed class MainForm : Form
         _right.Controls.Add(_chatView);
         _right.Controls.Add(_empty);
         _right.Controls.Add(_inputPanel);
+        _right.Controls.Add(_videoPanel);
         _right.Controls.Add(_screenBanner);
         _right.Controls.Add(_convHeader);
         _right.Controls.Add(_callBar);
@@ -959,6 +971,14 @@ internal sealed class MainForm : Form
         _hEnd.Visible = withSelected;
         _hEnd.Text = s switch { CallState.Ringing => "Отклонить", CallState.Calling => "Отменить", _ => "Завершить" };
         _hMute.Visible = _hVolume.Visible = withSelected && talking;
+        _hCamera.Visible = withSelected && s == CallState.InCall;
+        if (_call != null)
+        {
+            _hCamera.Text = _call.CameraOn ? "📷  Выключить камеру" : "📷  Камера";
+            Theme.Recolor(_hCamera, _call.CameraOn ? T.Accent : T.Grey);
+            _hCamera.ForeColor = _call.CameraOn ? T.BgDark : Color.White;
+        }
+        UpdateVideoPanel();
         _hScreen.Visible = withSelected && s == CallState.InCall;
         if (_call != null)
         {
@@ -1120,6 +1140,7 @@ internal sealed class MainForm : Form
         if (remote && _viewer == null && !_viewerDismissed) OpenViewer();
         if (!remote) { CloseViewer(); _viewerDismissed = false; }
         UpdateCallUiButtonsOnly();
+        if (!_call.SharingScreen) CloseOverlay();
     }
 
     private bool _viewerDismissed;
@@ -1140,12 +1161,77 @@ internal sealed class MainForm : Form
         _call.RemoteAudio.Volume = _settings.StreamVolume / 100f;
         _viewer = new ScreenViewerForm(_call.RemoteScreen, _call.RemoteAudio, Names.Of(_call.Peer), _settings.StreamVolume);
         _viewer.VolumeChanged += v => { _settings.StreamVolume = v; _settings.Save(); };
+        _viewer.PointerMoved += (x, y) => _call.SendPointerMove(x, y);
+        _viewer.PointerLeft += () => _call.SendPointerHide();
+        _viewer.PointerClicked += (x, y) => _call.SendPointerPing(x, y);
         _viewer.FormClosed += (_, _) =>
         {
             _viewer = null;
             if (_call.RemoteScreen.Active) _viewerDismissed = true;
         };
         _viewer.Show();
+    }
+
+    // ===================== Камера =====================
+
+    private void ToggleCamera()
+    {
+        if (_call == null || _call.State != CallState.InCall) return;
+        if (_call.CameraOn) { _call.StopCamera(); return; }
+
+        var cams = Cameras.List();
+        if (cams.Count == 0) { ShowNotice("Камера не найдена"); return; }
+        if (cams.Count == 1) { _ = StartCamera(cams[0]); return; }
+
+        var menu = Menus.Dark();
+        foreach (var c in cams)
+        {
+            var cam = c;
+            menu.Items.Add("📷  " + cam.Name + (cam.Name == _settings.CameraName ? "  ·  последняя" : ""), null, (_, _) => _ = StartCamera(cam));
+        }
+        menu.Show(_hCamera, new Point(0, _hCamera.Height));
+    }
+
+    private async Task StartCamera(FlashCap.CaptureDeviceDescriptor cam)
+    {
+        if (_call == null) return;
+        _settings.CameraName = cam.Name;
+        _settings.Save();
+        ShowNotice($"Включаем камеру «{cam.Name}»…");
+        await _call.StartCameraAsync(cam);
+        if (_call.CameraOn) ShowNotice($"Камера включена: {cam.Name}");
+    }
+
+    /// <summary>Панель видео видна, пока чья-то камера включена (в разговоре с открытым другом).</summary>
+    private void UpdateVideoPanel()
+    {
+        if (_call == null) return;
+        bool show = _call.State == CallState.InCall && _call.Peer.Value == _selected &&
+                    (_call.CameraOn || _call.RemoteCamera.Active);
+        _videoPanel.PeerName = Names.Of(_call.Peer);
+        _videoPanel.Bind(_call.RemoteCamera, _call.LocalCamera);
+        if (_videoPanel.Visible != show)
+        {
+            _videoPanel.Height = Scale(_videoPanel.Big ? 520 : 300);
+            _videoPanel.Visible = show;
+        }
+    }
+
+    // ===================== Курсор собеседника на моём экране =====================
+
+    private PointerOverlay? Overlay()
+    {
+        if (_call is not { SharingScreen: true }) return null;
+        if (_overlay == null || _overlay.IsDisposed)
+            _overlay = new PointerOverlay(_call.SharedScreenBounds, Names.Of(_call.Peer));
+        return _overlay;
+    }
+
+    private void CloseOverlay()
+    {
+        var o = _overlay;
+        _overlay = null;
+        o?.Close();
     }
 
     private void CloseViewer()
@@ -1177,6 +1263,7 @@ internal sealed class MainForm : Form
             _presence?.Tick(_settings.Favorites.Append(_selected).Where(id => id != 0));
             RefreshFriends();
 
+            if (_call is { State: CallState.InCall } c0) UpdateVideoPanel();
             if (_call is { State: CallState.InCall } c)
             {
                 UpdateCallTimer();
@@ -1314,6 +1401,7 @@ internal sealed class MainForm : Form
         _uiTimer.Stop();
         _updateTimer.Stop();
         CloseViewer();
+        CloseOverlay();
         _files.CancelAll();
         _call?.Dispose();
         _net?.Dispose();

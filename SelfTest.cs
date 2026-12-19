@@ -1,3 +1,4 @@
+using FlashCap;
 using System.Diagnostics;
 using System.Text;
 using Concentus;
@@ -84,6 +85,60 @@ internal static class SelfTest
 
         static double Gauss(Random r) => Math.Sqrt(-2 * Math.Log(1 - r.NextDouble())) * Math.Cos(2 * Math.PI * r.NextDouble());
         static float Pct(List<float> v, int p) { var s = v.OrderBy(x => x).ToList(); return s[Math.Min(s.Count - 1, s.Count * p / 100)]; }
+    }
+
+    /// <summary>Камера: выбор формата, захват 2 с, сжатие в JPEG как при отправке, декодирование как у получателя.</summary>
+    public static void RunCamera(string reportPath)
+    {
+        var sb = new StringBuilder();
+        try
+        {
+            var cams = Cameras.List();
+            sb.AppendLine($"[camera] found: {string.Join("; ", cams.Select(c => $"{c.Name} ({c.DeviceType})"))}");
+            if (cams.Count == 0) { File.WriteAllText(reportPath, sb.ToString()); return; }
+
+            var fmt = Cameras.PickFormat(cams[0])!;
+            sb.AppendLine($"[camera] format: {fmt.Width}x{fmt.Height} {fmt.PixelFormat} {fmt.FramesPerSecond}");
+
+            int frames = 0;
+            long jpegBytes = 0;
+            double encMs = 0, decMs = 0;
+            string outSize = "";
+            var codec = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders().First(c => c.FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid);
+
+            var device = cams[0].OpenAsync(fmt, scope =>
+            {
+                var raw = scope.Buffer.ExtractImage();
+                var sw = Stopwatch.StartNew();
+                using var src = new Bitmap(new MemoryStream(raw));
+                int w = Math.Min(640, src.Width), h = (int)Math.Round(src.Height * (double)w / src.Width);
+                using var frame = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+                using (var g = Graphics.FromImage(frame)) g.DrawImage(src, 0, 0, w, h);
+                using var ms = new MemoryStream();
+                using var p = new System.Drawing.Imaging.EncoderParameters(1);
+                p.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 60L);
+                frame.Save(ms, codec, p);
+                encMs += sw.Elapsed.TotalMilliseconds;
+
+                sw.Restart();
+                using var back = new Bitmap(new MemoryStream(ms.ToArray()));
+                decMs += sw.Elapsed.TotalMilliseconds;
+                outSize = $"{back.Width}x{back.Height}";
+                frames++;
+                jpegBytes += ms.Length;
+            }).GetAwaiter().GetResult();
+
+            device.StartAsync().GetAwaiter().GetResult();
+            Thread.Sleep(2500);
+            device.StopAsync().GetAwaiter().GetResult();
+            device.Dispose();
+
+            sb.AppendLine($"[camera] frames: {frames} in 2.5 s, out {outSize}, avg JPEG {jpegBytes / Math.Max(1, frames) / 1024} KB, " +
+                          $"encode {encMs / Math.Max(1, frames):0.0} ms, decode {decMs / Math.Max(1, frames):0.0} ms per frame");
+            sb.AppendLine($"[camera] traffic at 20 fps ≈ {jpegBytes / Math.Max(1, frames) * 20 / 1024} KB/s");
+        }
+        catch (Exception e) { sb.AppendLine("[camera] FAILED: " + e); }
+        File.WriteAllText(reportPath, sb.ToString());
     }
 
     public static void Run(string reportPath)
