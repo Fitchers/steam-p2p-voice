@@ -54,8 +54,9 @@ jobs:
           --packVersion ${{ env.VERSION }}
           --packDir publish
           --mainExe SteamCall.exe
-          --packTitle SteamCall
+          --packTitle SteamTalk
           --packAuthors Fitchers
+          --icon Assets/icon.ico
           --releaseNotes release-notes.md
 
       - name: Публикация в GitHub Releases
@@ -64,7 +65,7 @@ jobs:
           --repoUrl https://github.com/${{ github.repository }}
           --token ${{ secrets.GITHUB_TOKEN }}
           --tag ${{ github.ref_name }}
-          --releaseName "SteamCall ${{ env.VERSION }}"
+          --releaseName "SteamTalk ${{ env.VERSION }}"
           --publish
 
       - name: Убрать portable-архив из релиза (нужен только Setup.exe)

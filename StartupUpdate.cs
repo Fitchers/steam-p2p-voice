@@ -53,7 +53,7 @@ internal static class StartupUpdate
 
             AutoScaleDimensions = new SizeF(96f, 96f);
             AutoScaleMode = AutoScaleMode.Dpi;
-            Text = "SteamCall";
+            Text = "SteamTalk";
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = MinimizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
@@ -64,7 +64,7 @@ internal static class StartupUpdate
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
             _label.SetBounds(20, 20, 340, 26);
-            _label.Text = $"Обновление SteamCall до v{info.TargetFullRelease.Version}…";
+            _label.Text = $"Обновление SteamTalk до v{info.TargetFullRelease.Version}…";
             _progress.SetBounds(20, 58, 340, 18);
             _progress.Style = ProgressBarStyle.Continuous;
             Controls.AddRange([_label, _progress]);

@@ -1,322 +1,292 @@
-using System.Collections.Concurrent;
-using System.Runtime.InteropServices;
-using NAudio.Wave;
 using Steamworks;
+using SteamCall.Audio;
+using SteamCall.Net;
+using SteamCall.Sharing;
 
 namespace SteamCall;
 
 public enum CallState { Idle, Calling, Ringing, InCall }
 
+/// <summary>Итог звонка — для записи в историю чата.</summary>
+internal sealed record CallSummary(SteamId Peer, bool Outgoing, bool Connected, TimeSpan Duration, string Reason);
+
 /// <summary>
-/// Логика звонка: сигнализация и голос поверх Steam P2P (AppID 480).
-/// Голос — встроенный кодек Steam (SteamUser.VoiceRecord / ReadVoiceData / DecompressVoice).
-///
-/// Потоки:
-///  • аудиопоток (каждые ~5 мс) — снимает голос с микрофона, отправляет его,
-///    читает все входящие пакеты и сразу декодирует голос в буфер воспроизведения;
-///  • UI-поток (Tick по таймеру окна) — обрабатывает служебные пакеты (вызов, ответ, сброс)
-///    и меняет состояние, чтобы события StateChanged/Notice приходили в UI-поток.
+/// Сигнализация звонка (вызов, ответ, сброс, таймауты, совместимость версий),
+/// голос (AudioEngine) и демонстрация экрана. Методы — из UI-потока.
 /// </summary>
 internal sealed class CallManager : IDisposable
 {
-    private const int Channel = 0;
-    private const byte PktCall = 1, PktAccept = 2, PktDecline = 3, PktHangup = 4, PktVoice = 5, PktPing = 6;
+    private readonly Transport _net;
+    private ScreenSender? _screenSender;
+    private DateTime _lastPingSent;
+    private bool _outgoing;
 
-    private const int JitterTargetMs = 80;  // запас перед воспроизведением
-    private const int JitterMaxMs = 250;    // больше — догоняем, чтобы не росла задержка
+    private StreamAudioSender? _streamAudioSender;
 
-    private volatile int _state = (int)CallState.Idle;
-    private long _peerId;
-    private volatile bool _muted;
-    private long _lastPeerPacketTicks;
-    private long _lastVoiceInTicks;
-    private long _lastVoiceOutTicks;
+    public AudioEngine Audio { get; }
+    public ScreenReceiver RemoteScreen { get; }
+    public StreamAudioReceiver RemoteAudio { get; } = new();
 
-    public CallState State => (CallState)_state;
-    public SteamId Peer => (ulong)Interlocked.Read(ref _peerId);
-    public bool Muted { get => _muted; set => _muted = value; }
+    public CallState State { get; private set; } = CallState.Idle;
+    public SteamId Peer { get; private set; }
     public DateTime CallStarted { get; private set; }
-    public DateTime LastVoiceIn => new(Interlocked.Read(ref _lastVoiceInTicks));
-    public DateTime LastVoiceOut => new(Interlocked.Read(ref _lastVoiceOutTicks));
+    public bool SharingScreen => _screenSender != null;
 
     public event Action? StateChanged;
+    public event Action? ScreenChanged;
     public event Action<string>? Notice;
+    public event Action<CallSummary>? CallEnded;
 
-    private DateTime _lastPingSent;
-    private readonly ConcurrentQueue<(SteamId From, byte Type)> _control = new();
-    private readonly MemoryStream _voiceBuf = new();
-    private readonly MemoryStream _pcmBuf = new();
-    private readonly WaveOutEvent _waveOut;
-    private readonly JitterBuffer _playback;
-    private readonly Thread _audioThread;
-    private volatile bool _running = true;
-
-    public CallManager()
+    public CallManager(Transport net)
     {
-        SteamNetworking.OnP2PSessionRequest = id => SteamNetworking.AcceptP2PSessionWithUser(id);
-        SteamNetworking.OnP2PConnectionFailed = (id, err) =>
+        _net = net;
+        Audio = new AudioEngine(net);
+        RemoteScreen = new ScreenReceiver(net);
+
+        _net.ControlReceived += OnControl;
+        _net.ScreenDataReceived += OnScreenData;
+        _net.StreamAudioReceived += (from, data) => RemoteAudio.OnPacket(from, data);
+        _net.ConnectionFailed += id =>
         {
             if (id != Peer || State == CallState.Idle) return;
-            Notice?.Invoke($"Соединение с {NameOf(id)} оборвалось ({err})");
-            Reset();
+            End(sendHangup: false, $"Соединение с {Names.Of(id)} оборвалось");
         };
-
-        var rate = (int)SteamUser.OptimalSampleRate;
-        SteamUser.SampleRate = (uint)rate;
-
-        _playback = new JitterBuffer(new WaveFormat(rate, 16, 1), JitterTargetMs, JitterMaxMs);
-        _waveOut = new WaveOutEvent { DesiredLatency = 90, NumberOfBuffers = 3 };
-        _waveOut.Init(_playback);
-        _waveOut.Play();
-
-        timeBeginPeriod(1); // точный Thread.Sleep (иначе шаг ~15 мс)
-        _audioThread = new Thread(AudioLoop) { IsBackground = true, Name = "SteamCall audio", Priority = ThreadPriority.AboveNormal };
-        _audioThread.Start();
     }
 
-    public float Volume
-    {
-        get => _waveOut.Volume;
-        set => _waveOut.Volume = Math.Clamp(value, 0f, 1f);
-    }
-
-    // ===================== Аудиопоток =====================
-
-    private void AudioLoop()
-    {
-        while (_running)
-        {
-            try
-            {
-                PumpPackets();
-                if (State == CallState.InCall) SendVoice();
-            }
-            catch
-            {
-                // единичный сбой не должен убивать поток
-            }
-            Thread.Sleep(5);
-        }
-    }
-
-    private void PumpPackets()
-    {
-        while (SteamNetworking.IsP2PPacketAvailable(Channel))
-        {
-            var pkt = SteamNetworking.ReadP2PPacket(Channel);
-            if (pkt is not { } p || p.Data == null || p.Data.Length == 0) continue;
-
-            var type = p.Data[0];
-            if (p.SteamId == Peer) Interlocked.Exchange(ref _lastPeerPacketTicks, DateTime.Now.Ticks);
-
-            if (type == PktVoice)
-            {
-                if (p.SteamId == Peer && State == CallState.InCall) PlayVoice(p.Data);
-            }
-            else if (type != PktPing)
-            {
-                _control.Enqueue((p.SteamId, type));
-            }
-        }
-    }
-
-    private void SendVoice()
-    {
-        if (!SteamUser.HasVoiceData) return;
-
-        _voiceBuf.SetLength(0);
-        var len = SteamUser.ReadVoiceData(_voiceBuf); // читаем всегда, чтобы не копилось
-        if (len <= 0 || _muted) return;
-
-        // Unreliable, а не UnreliableNoDelay: NoDelay выбрасывает пакет,
-        // если его нельзя отправить мгновенно, — это давало дыры в звуке
-        Send(PktVoice, P2PSend.Unreliable, _voiceBuf.GetBuffer(), (int)_voiceBuf.Length);
-        Interlocked.Exchange(ref _lastVoiceOutTicks, DateTime.Now.Ticks);
-    }
-
-    private void PlayVoice(byte[] packet)
-    {
-        using var input = new MemoryStream(packet, 1, packet.Length - 1, writable: false);
-        _pcmBuf.SetLength(0);
-        var pcmLen = SteamUser.DecompressVoice(input, packet.Length - 1, _pcmBuf);
-        if (pcmLen <= 0) return;
-
-        _playback.Add(_pcmBuf.GetBuffer(), 0, (int)_pcmBuf.Length);
-        Interlocked.Exchange(ref _lastVoiceInTicks, DateTime.Now.Ticks);
-    }
-
-    // ===================== UI-поток =====================
-
-    public void Tick()
-    {
-        while (_control.TryDequeue(out var c)) HandleControl(c.From, c.Type);
-        Housekeeping();
-    }
+    // ===================== Действия пользователя =====================
 
     public void Call(SteamId target)
     {
         if (State != CallState.Idle) return;
         if (target == SteamClient.SteamId) { Notice?.Invoke("Нельзя позвонить самому себе"); return; }
 
-        SetPeer(target);
-        TouchPeer();
+        Peer = target;
+        _outgoing = true;
         _lastPingSent = DateTime.Now;
-        Send(PktCall, P2PSend.Reliable);
+        CallStarted = DateTime.Now;
+        _net.Send(target, new PacketWriter(Proto.Call).U8(Proto.Version));
         SetState(CallState.Calling);
     }
 
     public void Accept()
     {
         if (State != CallState.Ringing) return;
-        Send(PktAccept, P2PSend.Reliable);
+        _net.Send(Peer, new PacketWriter(Proto.Accept).U8(Proto.Version));
         BeginCall();
     }
 
     public void Decline()
     {
         if (State != CallState.Ringing) return;
-        Send(PktDecline, P2PSend.Reliable);
-        Notice?.Invoke("Звонок отклонён");
-        Reset();
+        _net.Send(Peer, new PacketWriter(Proto.Decline));
+        End(sendHangup: false, "Вы отклонили звонок");
     }
 
     public void Hangup()
     {
         if (State == CallState.Idle) return;
-        Send(PktHangup, P2PSend.Reliable);
-        Notice?.Invoke(State == CallState.Calling ? "Звонок отменён" : $"Звонок с {NameOf(Peer)} завершён");
-        Reset();
+        End(sendHangup: true, State == CallState.Calling ? "Звонок отменён" : "Звонок завершён");
     }
 
-    private void HandleControl(SteamId from, byte type)
+    public void ToggleMute() => Audio.Muted = !Audio.Muted;
+
+    public void StartScreenShare(Rectangle screenBounds, bool withAudio)
     {
-        if (type == PktCall)
+        if (State != CallState.InCall || _screenSender != null) return;
+        _screenSender = new ScreenSender(_net, Peer, screenBounds);
+        _screenSender.Error += msg => Notice?.Invoke(msg);
+
+        if (withAudio)
         {
-            if (State == CallState.Idle)
-            {
-                SetPeer(from);
-                TouchPeer();
-                SetState(CallState.Ringing);
-            }
-            else if (from != Peer)
-            {
-                var busy = new[] { PktDecline }; // заняты
-                SteamNetworking.SendP2PPacket(from, busy, busy.Length, Channel, P2PSend.Reliable);
-            }
-            else if (State == CallState.Calling)
-            {
-                // Позвонили друг другу одновременно — соединяем
-                Send(PktAccept, P2PSend.Reliable);
-                BeginCall();
-            }
-            return;
+            try { _streamAudioSender = new StreamAudioSender(_net, Peer); }
+            catch (Exception e) { Notice?.Invoke("Звук компьютера не транслируется: " + e.Message + " (нужна Windows 10 2004 или новее)"); }
         }
+        ScreenChanged?.Invoke();
+    }
 
-        if (from != Peer) return;
+    public void StopScreenShare()
+    {
+        var a = _streamAudioSender;
+        _streamAudioSender = null;
+        a?.Dispose();
 
-        switch (type)
+        var s = _screenSender;
+        if (s == null) return;
+        _screenSender = null;
+        s.Dispose();
+        ScreenChanged?.Invoke();
+    }
+
+    public bool SharingAudio => _streamAudioSender != null;
+
+    // ===================== Входящие пакеты =====================
+
+    private void OnControl(SteamId from, PacketReader r)
+    {
+        switch (r.Type)
         {
-            case PktAccept when State == CallState.Calling:
+            case Proto.Call:
+            {
+                int ver = r.Remaining > 0 ? r.U8() : 1;
+                if (ver < Proto.Version)
+                {
+                    _net.Send(from, new PacketWriter(Proto.Decline));
+                    Notice?.Invoke($"{Names.Of(from)} звонит со старой версии SteamTalk — пусть перезапустит программу, она обновится");
+                    return;
+                }
+
+                if (State == CallState.Idle)
+                {
+                    Peer = from;
+                    _outgoing = false;
+                    CallStarted = DateTime.Now;
+                    SetState(CallState.Ringing);
+                }
+                else if (from != Peer)
+                {
+                    _net.Send(from, new PacketWriter(Proto.Decline)); // заняты
+                }
+                else if (State == CallState.Calling)
+                {
+                    // позвонили друг другу одновременно — соединяем
+                    _net.Send(Peer, new PacketWriter(Proto.Accept).U8(Proto.Version));
+                    BeginCall();
+                }
+                break;
+            }
+
+            case Proto.Accept when from == Peer && State == CallState.Calling:
+            {
+                int ver = r.Remaining > 0 ? r.U8() : 1;
+                if (ver < Proto.Version)
+                {
+                    End(sendHangup: true, $"У {Names.Of(from)} старая версия SteamTalk — пусть перезапустит программу, она обновится");
+                    return;
+                }
                 BeginCall();
                 break;
-            case PktDecline when State == CallState.Calling:
-                Notice?.Invoke($"{NameOf(from)} отклонил(а) звонок или уже разговаривает");
-                Reset();
+            }
+
+            case Proto.Decline when from == Peer && State == CallState.Calling:
+                End(sendHangup: false, $"{Names.Of(from)} отклонил(а) звонок или уже разговаривает");
                 break;
-            case PktHangup when State != CallState.Idle:
-                Notice?.Invoke(State == CallState.Ringing
-                    ? $"{NameOf(from)} отменил(а) звонок"
-                    : $"{NameOf(from)} завершил(а) звонок");
-                Reset();
+
+            case Proto.Hangup when from == Peer && State != CallState.Idle:
+                End(sendHangup: false, State == CallState.Ringing
+                    ? $"{Names.Of(from)} отменил(а) звонок"
+                    : $"{Names.Of(from)} завершил(а) звонок");
+                break;
+
+            case Proto.ScreenStart when from == Peer && State == CallState.InCall:
+            {
+                int w = r.U16(), h = r.U16();
+                RemoteScreen.Start(from, w, h);
+                RemoteAudio.Peer = from;
+                RemoteAudio.Reset();
+                RemoteAudio.Active = true;
+                ScreenChanged?.Invoke();
+                break;
+            }
+
+            case Proto.ScreenStop when from == Peer:
+                RemoteScreen.Stop();
+                RemoteAudio.Active = false;
+                ScreenChanged?.Invoke();
                 break;
         }
     }
+
+    /// <summary>Данные экрана (сетевой поток).</summary>
+    private void OnScreenData(SteamId from, byte[] data)
+    {
+        if (from != Peer) return;
+        if (data[0] == Proto.ScreenChunk) RemoteScreen.OnChunk(from, data);
+        else if (data[0] == Proto.ScreenAck && data.Length >= 5) _screenSender?.OnAck(BitConverter.ToUInt32(data, 1));
+    }
+
+    // ===================== Жизненный цикл =====================
 
     private void BeginCall()
     {
         CallStarted = DateTime.Now;
-        TouchPeer();
-        _playback.Clear();
-        SteamUser.VoiceRecord = true;
+        Audio.Start(Peer); // микрофон стартует в фоне, предупреждения придут через Tick
+
         SteamFriends.SetPlayedWith(Peer);
-        Notice?.Invoke($"Разговор с {NameOf(Peer)} начат");
         SetState(CallState.InCall);
     }
 
-    private void Reset()
+    private void End(bool sendHangup, string reason)
     {
-        SteamUser.VoiceRecord = false;
-        var old = Peer;
-        _state = (int)CallState.Idle; // сначала останавливаем аудиопоток
-        SetPeer(default);
-        _playback.Clear();
-        if (old.IsValid) SteamNetworking.CloseP2PSessionWithUser(old);
+        if (State == CallState.Idle) return;
+        if (sendHangup) _net.Send(Peer, new PacketWriter(Proto.Hangup));
+
+        var summary = new CallSummary(Peer, _outgoing, State == CallState.InCall,
+            State == CallState.InCall ? DateTime.Now - CallStarted : TimeSpan.Zero, reason);
+
+        StopScreenShare();
+        RemoteScreen.Stop();
+        RemoteAudio.Active = false;
+        RemoteAudio.Reset();
+        Audio.Stop();
+        Peer = default;
         SetState(CallState.Idle);
+        ScreenChanged?.Invoke();
+
+        Notice?.Invoke(reason);
+        CallEnded?.Invoke(summary);
     }
 
-    private void Housekeeping()
+    /// <summary>Пинги и таймауты (вызывать из UI-таймера).</summary>
+    public void Tick()
     {
+        if (Audio.PendingWarning is { } w)
+        {
+            Audio.PendingWarning = null;
+            if (State == CallState.InCall) Notice?.Invoke(w);
+        }
         if (State == CallState.Idle) return;
         var now = DateTime.Now;
 
         if ((now - _lastPingSent).TotalSeconds >= 2)
         {
             _lastPingSent = now;
-            if (State == CallState.InCall) Send(PktPing, P2PSend.Unreliable);
-            else if (State == CallState.Calling) Send(PktCall, P2PSend.Reliable);
+            if (State == CallState.InCall) _net.Send(Peer, new PacketWriter(Proto.Ping), P2PSend.Unreliable);
+            else if (State == CallState.Calling) _net.Send(Peer, new PacketWriter(Proto.Call).U8(Proto.Version)); // повтор вызова
         }
 
-        var silent = now - new DateTime(Interlocked.Read(ref _lastPeerPacketTicks));
-        var timeout = State == CallState.InCall ? 10 : 30;
-        if (silent.TotalSeconds <= timeout) return;
+        var lastHeard = _net.LastSeen(Peer);
+        if (lastHeard < CallStarted) lastHeard = CallStarted;
+        var silent = now - lastHeard;
 
-        Notice?.Invoke(State switch
-        {
-            CallState.Calling => $"{NameOf(Peer)} не отвечает — у собеседника должен быть запущен SteamCall",
-            CallState.Ringing => "Пропущенный звонок",
-            _ => $"Связь с {NameOf(Peer)} потеряна"
-        });
-        Send(PktHangup, P2PSend.Reliable);
-        Reset();
+        if (State == CallState.InCall && silent.TotalSeconds > 10)
+            End(sendHangup: true, $"Связь с {Names.Of(Peer)} потеряна");
+        else if (State == CallState.Calling && (now - CallStarted).TotalSeconds > 40)
+            End(sendHangup: true, $"{Names.Of(Peer)} не отвечает");
+        else if (State == CallState.Ringing && silent.TotalSeconds > 8)
+            End(sendHangup: false, $"Пропущенный звонок от {Names.Of(Peer)}");
     }
-
-    // ===================== Утилиты =====================
 
     private void SetState(CallState s)
     {
-        _state = (int)s;
+        State = s;
         StateChanged?.Invoke();
-    }
-
-    private void SetPeer(SteamId id) => Interlocked.Exchange(ref _peerId, (long)id.Value);
-    private void TouchPeer() => Interlocked.Exchange(ref _lastPeerPacketTicks, DateTime.Now.Ticks);
-
-    private void Send(byte type, P2PSend mode, byte[]? payload = null, int payloadLen = 0)
-    {
-        var peer = Peer;
-        if (!peer.IsValid) return;
-        var data = new byte[1 + payloadLen];
-        data[0] = type;
-        if (payload != null && payloadLen > 0) Buffer.BlockCopy(payload, 0, data, 1, payloadLen);
-        SteamNetworking.SendP2PPacket(peer, data, data.Length, Channel, mode);
-    }
-
-    public static string NameOf(SteamId id)
-    {
-        if (!id.IsValid) return "?";
-        var n = new Friend(id).Name;
-        return string.IsNullOrEmpty(n) || n == "[unknown]" ? id.Value.ToString() : n;
     }
 
     public void Dispose()
     {
         Hangup();
-        _running = false;
-        _audioThread.Join(500);
-        _waveOut.Dispose();
-        timeEndPeriod(1);
+        Audio.Dispose();
+        RemoteScreen.Dispose();
+        RemoteAudio.Dispose();
     }
+}
 
-    [DllImport("winmm.dll")] private static extern uint timeBeginPeriod(uint ms);
-    [DllImport("winmm.dll")] private static extern uint timeEndPeriod(uint ms);
+internal static class Names
+{
+    public static string Of(SteamId id)
+    {
+        if (!id.IsValid) return "?";
+        var n = new Friend(id).Name;
+        return string.IsNullOrEmpty(n) || n == "[unknown]" ? id.Value.ToString() : n;
+    }
 }

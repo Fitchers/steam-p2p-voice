@@ -1,6 +1,6 @@
 using NAudio.Wave;
 
-namespace SteamCall;
+namespace SteamCall.Audio;
 
 /// <summary>
 /// Буфер воспроизведения против рывков сети (jitter buffer) для 16-бит моно PCM.
