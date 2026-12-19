@@ -43,8 +43,8 @@
 
 ## Выпуск новой версии
 ```
-git tag v1.2.1
-git push origin v1.2.1
+git tag v1.2.2
+git push origin v1.2.2
 ```
 GitHub Actions ([release.yml](.github/workflows/release.yml)) соберёт программу, упакует её через
 [Velopack](https://velopack.io) и опубликует релиз. Установленные копии обновятся сами.
