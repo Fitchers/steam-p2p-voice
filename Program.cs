@@ -20,6 +20,9 @@ internal static class Program
         // --demo: показать интерфейс без Steam (для проверки внешнего вида)
         var demo = args.Contains("--demo");
 
+        // При запуске сначала ставим свежую версию, если она вышла
+        if (!demo && StartupUpdate.Run()) return;
+
         if (!demo)
         {
             try { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "steam_appid.txt"), AppId.ToString()); } catch { }
