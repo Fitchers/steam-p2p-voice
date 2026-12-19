@@ -9,7 +9,7 @@
 ## Установка
 Скачайте **[SteamCall-win-Setup.exe](https://github.com/Fitchers/steam-p2p-voice/releases/latest/download/SteamCall-win-Setup.exe)**
 и запустите его. Ярлык SteamTalk появится на рабочем столе и в меню «Пуск».
-Steam должен быть запущен.
+Если Steam выключен, SteamTalk сам запустит его (свёрнутым) и подождёт входа в аккаунт.
 
 Программа обновляется сама: при запуске и раз в 2 часа она проверяет GitHub Releases.
 
@@ -38,8 +38,8 @@ Steam должен быть запущен.
 
 ## Выпуск новой версии
 ```
-git tag v1.1.2
-git push origin v1.1.2
+git tag v1.1.3
+git push origin v1.1.3
 ```
 GitHub Actions ([release.yml](.github/workflows/release.yml)) соберёт программу, упакует её через
 [Velopack](https://velopack.io) и опубликует релиз. Установленные копии обновятся сами.

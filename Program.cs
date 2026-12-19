@@ -44,19 +44,8 @@ internal static class Program
         {
             try { File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "steam_appid.txt"), AppId.ToString()); } catch { }
 
-            try
-            {
-                SteamClient.Init(AppId, asyncCallbacks: false);
-            }
-            catch (Exception e)
-            {
-                MessageBox.Show(
-                    "Не удалось подключиться к Steam.\n\n" +
-                    "Запустите клиент Steam, войдите в аккаунт и откройте SteamTalk снова.\n\n" +
-                    $"Подробности: {e.Message}",
-                    "SteamTalk", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                return;
-            }
+            // Steam выключен — запустим его сами и подождём входа в аккаунт
+            if (!SteamStarter.Connect(AppId)) return;
         }
 
         try
